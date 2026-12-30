@@ -122,5 +122,9 @@ data class LiveTelemetry(
     val currentDb: Double = 0.0,
     val peakDb: Double = 0.0,
     val recentWaveform: List<Float> = List(40) { 0.04f },
+    val primaryBytesRecorded: Long = 0L,
+    val secondaryBytesRecorded: Long = 0L,
+    val primaryActive: Boolean = false,
+    val secondaryActive: Boolean = false,
     val statusError: String? = null
 )

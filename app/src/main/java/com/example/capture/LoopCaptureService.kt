@@ -158,6 +158,17 @@ class LoopCaptureService : Service(), LifecycleOwner {
     private var isMicSilencedByOs = false
     private var wasCallActive = false
     private var pausedForCall = false
+    private var isPipelineBound = false
+    private var boundEffectiveMode: CaptureMode? = null
+    private var primaryLastBytes = -1L
+    private var secondaryLastBytes = -1L
+    private var primaryLastDurationNs = -1L
+    private var secondaryLastDurationNs = -1L
+    private var primaryLastAdvanceMs = 0L
+    private var secondaryLastAdvanceMs = 0L
+    private var dualStallRecoveries = 0
+    private var forceDualLowQuality = false
+    private var pendingStallRebind = false
 
     private class DualPairState(
         val sessionId: Long,
@@ -169,6 +180,8 @@ class LoopCaptureService : Service(), LifecycleOwner {
         var secondaryTarget: StorageTarget? = null,
         var primaryDone: Boolean = false,
         var secondaryDone: Boolean = false,
+        var primaryError: Boolean = false,
+        var secondaryError: Boolean = false,
         var mergeHandled: Boolean = false
     )
 
@@ -178,6 +191,7 @@ class LoopCaptureService : Service(), LifecycleOwner {
         super.onCreate()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
         container = AppContainer.getInstance(applicationContext)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         createNotificationChannel()
@@ -240,6 +254,7 @@ class LoopCaptureService : Service(), LifecycleOwner {
     }
 
     override fun onDestroy() {
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         LoopCaptureState.onPreviewProvidersChanged = null
@@ -289,6 +304,9 @@ class LoopCaptureService : Service(), LifecycleOwner {
 
             sessionStartMs = System.currentTimeMillis()
             segmentsInSession = 0
+            dualStallRecoveries = 0
+            forceDualLowQuality = false
+            pendingStallRebind = false
 
             val (resolvedMode, lensDesc, fallbackMsg) = resolveEffectiveMode(
                 requested = requestedMode,
@@ -461,12 +479,68 @@ class LoopCaptureService : Service(), LifecycleOwner {
         }
     }
 
-    private fun startPipelineAndSegment() {
-        if (!shouldContinueLoop) return
+    private fun startPipelineAndSegment(forceRebind: Boolean = false) {
+        if (!shouldContinueLoop || pausedForCall) return
         if (effectiveMode == CaptureMode.AUDIO_ONLY) {
             startAudioOnlySegment()
+            return
+        }
+        val canReuseBound = !forceRebind &&
+            isPipelineBound &&
+            boundEffectiveMode == effectiveMode &&
+            videoCapture != null &&
+            (effectiveMode != CaptureMode.DUAL_VIDEO || secondaryVideoCapture != null)
+        if (canReuseBound) {
+            startNextSegmentOnBoundPipeline()
         } else {
             bindCameraAndStartSegment()
+        }
+    }
+
+    private fun startNextSegmentOnBoundPipeline() {
+        val pri = videoCapture ?: run {
+            bindCameraAndStartSegment()
+            return
+        }
+        if (effectiveMode == CaptureMode.DUAL_VIDEO) {
+            val sec = secondaryVideoCapture ?: run {
+                bindCameraAndStartSegment()
+                return
+            }
+            val sessionId = activeSessionId ?: return
+            val pairState = DualPairState(
+                sessionId = sessionId,
+                micLabel = effectiveMicLabel
+            )
+            activeDualPair = pairState
+            resetStreamHealthCounters()
+            startVideoSegment(pri, lensLabel = "Rear (Dual)", isPrimary = true, dualPair = pairState)
+            startVideoSegment(sec, lensLabel = "Front (Dual)", isPrimary = false, dualPair = pairState)
+        } else {
+            resetStreamHealthCounters()
+            startVideoSegment(
+                pri,
+                lensLabel = if (effectiveMode == CaptureMode.FRONT_VIDEO) "Front Camera" else "Rear Camera",
+                isPrimary = true
+            )
+        }
+    }
+
+    private fun resetStreamHealthCounters() {
+        val now = System.currentTimeMillis()
+        primaryLastBytes = -1L
+        secondaryLastBytes = -1L
+        primaryLastDurationNs = -1L
+        secondaryLastDurationNs = -1L
+        primaryLastAdvanceMs = now
+        secondaryLastAdvanceMs = now
+        LoopCaptureState.update {
+            it.copy(
+                primaryBytesRecorded = 0L,
+                secondaryBytesRecorded = 0L,
+                primaryActive = false,
+                secondaryActive = false
+            )
         }
     }
 
@@ -478,6 +552,11 @@ class LoopCaptureService : Service(), LifecycleOwner {
                 val provider = providerFuture.get()
                 cameraProvider = provider
                 provider.unbindAll()
+                isPipelineBound = false
+                boundEffectiveMode = null
+                primaryPreview = null
+                secondaryPreview = null
+                secondaryVideoCapture = null
 
                 val quality = when (currentSettings.videoQuality) {
                     VideoQualityPreset.LOW -> Quality.SD
@@ -488,14 +567,6 @@ class LoopCaptureService : Service(), LifecycleOwner {
                     quality,
                     FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
                 )
-
-                val pPreview = Preview.Builder().build()
-                primaryPreview = pPreview
-                val pRecorder = Recorder.Builder()
-                    .setQualitySelector(qualitySelector)
-                    .build()
-                val pVideo = VideoCapture.withOutput(pRecorder)
-                videoCapture = pVideo
 
                 if (effectiveMode == CaptureMode.DUAL_VIDEO) {
                     val concurrentInfos = provider.availableConcurrentCameraInfos
@@ -511,65 +582,41 @@ class LoopCaptureService : Service(), LifecycleOwner {
                             it.lensFacing == CameraSelector.LENS_FACING_FRONT
                         }.cameraSelector
 
-                        // Android concurrent cameras often cap ISP throughput below 1080p; use HD/SD max.
-                        val dualBackQuality = if (currentSettings.videoQuality == VideoQualityPreset.LOW) {
-                            Quality.SD
+                        // Bind pure VideoCapture-only streams (NO Preview use cases) in dual mode so
+                        // closing/backgrounding the app never detaches a Preview surface or freezes the
+                        // front camera, and ISP load stays at 2 streams instead of 4.
+                        val useLowDual = forceDualLowQuality || currentSettings.videoQuality == VideoQualityPreset.LOW
+                        val qualityPairs = if (useLowDual) {
+                            listOf(Quality.SD to Quality.SD)
                         } else {
-                            Quality.HD
-                        }
-                        val dualBackRecorder = Recorder.Builder()
-                            .setQualitySelector(
-                                QualitySelector.from(
-                                    dualBackQuality,
-                                    FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
-                                )
-                            )
-                            .build()
-                        val dualBackVideo = VideoCapture.withOutput(dualBackRecorder)
-                        videoCapture = dualBackVideo
-
-                        val sRecorder = Recorder.Builder()
-                            .setQualitySelector(
-                                QualitySelector.from(
-                                    Quality.SD,
-                                    FallbackStrategy.lowerQualityOrHigherThan(Quality.LOWEST)
-                                )
-                            )
-                            .build()
-                        val sVideo = VideoCapture.withOutput(sRecorder)
-                        secondaryVideoCapture = sVideo
-
-                        var boundDual = false
-                        // Attempt 1: 4-stream concurrent (rear preview+video, front preview+video)
-                        try {
-                            val sPreview = Preview.Builder().build()
-                            secondaryPreview = sPreview
-                            val backGroup = UseCaseGroup.Builder()
-                                .addUseCase(pPreview)
-                                .addUseCase(dualBackVideo)
-                                .build()
-                            val frontGroup = UseCaseGroup.Builder()
-                                .addUseCase(sPreview)
-                                .addUseCase(sVideo)
-                                .build()
-                            provider.bindToLifecycle(
-                                listOf(
-                                    ConcurrentCamera.SingleCameraConfig(backSelector, backGroup, this),
-                                    ConcurrentCamera.SingleCameraConfig(frontSelector, frontGroup, this)
-                                )
-                            )
-                            boundDual = true
-                        } catch (e: Exception) {
-                            Log.w(TAG, "4-stream dual bind failed; retrying without secondary preview", e)
-                            provider.unbindAll()
-                            secondaryPreview = null
+                            listOf(Quality.HD to Quality.SD, Quality.SD to Quality.SD)
                         }
 
-                        // Attempt 2: 3-stream concurrent (rear preview+video, front video only — fits stricter ISPs)
-                        if (!boundDual) {
+                        var boundBackVideo: VideoCapture<Recorder>? = null
+                        var boundFrontVideo: VideoCapture<Recorder>? = null
+                        for ((backQ, frontQ) in qualityPairs) {
                             try {
+                                val dualBackRecorder = Recorder.Builder()
+                                    .setQualitySelector(
+                                        QualitySelector.from(
+                                            backQ,
+                                            FallbackStrategy.lowerQualityOrHigherThan(Quality.LOWEST)
+                                        )
+                                    )
+                                    .build()
+                                val dualBackVideo = VideoCapture.withOutput(dualBackRecorder)
+
+                                val sRecorder = Recorder.Builder()
+                                    .setQualitySelector(
+                                        QualitySelector.from(
+                                            frontQ,
+                                            FallbackStrategy.lowerQualityOrHigherThan(Quality.LOWEST)
+                                        )
+                                    )
+                                    .build()
+                                val sVideo = VideoCapture.withOutput(sRecorder)
+
                                 val backGroup = UseCaseGroup.Builder()
-                                    .addUseCase(pPreview)
                                     .addUseCase(dualBackVideo)
                                     .build()
                                 val frontGroup = UseCaseGroup.Builder()
@@ -581,49 +628,55 @@ class LoopCaptureService : Service(), LifecycleOwner {
                                         ConcurrentCamera.SingleCameraConfig(frontSelector, frontGroup, this)
                                     )
                                 )
-                                boundDual = true
+                                boundBackVideo = dualBackVideo
+                                boundFrontVideo = sVideo
+                                break
                             } catch (e: Exception) {
-                                Log.w(TAG, "Dual concurrent bind failed; falling back to single rear", e)
+                                Log.w(TAG, "Dual headless bind failed for ($backQ/$frontQ)", e)
                                 provider.unbindAll()
-                                secondaryVideoCapture = null
-                                secondaryPreview = null
-                                effectiveMode = CaptureMode.REAR_VIDEO
-                                effectiveLensLabel = "Rear Camera"
-                                isFallbackActive = true
-                                fallbackReason = "Dual concurrent recording exceeded camera ISP capacity; fell back to Rear Camera."
-                                LoopCaptureState.update {
-                                    it.copy(
-                                        activeMode = effectiveMode,
-                                        effectiveLensLabel = effectiveLensLabel,
-                                        isFallbackActive = true,
-                                        fallbackReason = fallbackReason
-                                    )
-                                }
-                                serviceScope.launch {
-                                    container.repository.logEvent(
-                                        type = EventType.HARDWARE_FALLBACK,
-                                        title = "Dual camera fallback",
-                                        detail = fallbackReason.orEmpty(),
-                                        sessionId = activeSessionId
-                                    )
-                                }
                             }
                         }
 
-                        if (boundDual) {
-                            val sessionId = activeSessionId ?: return@addListener
-                            val pairState = DualPairState(
-                                sessionId = sessionId,
-                                micLabel = effectiveMicLabel
-                            )
-                            activeDualPair = pairState
-                            attachPreviewsIfBound()
-                            startVideoSegment(dualBackVideo, lensLabel = "Rear (Dual)", isPrimary = true, dualPair = pairState)
-                            startVideoSegment(sVideo, lensLabel = "Front (Dual)", isPrimary = false, dualPair = pairState)
+                        if (boundBackVideo != null && boundFrontVideo != null) {
+                            videoCapture = boundBackVideo
+                            secondaryVideoCapture = boundFrontVideo
+                            isPipelineBound = true
+                            boundEffectiveMode = CaptureMode.DUAL_VIDEO
+                            startNextSegmentOnBoundPipeline()
                             return@addListener
+                        }
+
+                        // Both concurrent bind attempts failed — fall back cleanly to rear camera.
+                        effectiveMode = CaptureMode.REAR_VIDEO
+                        effectiveLensLabel = "Rear Camera"
+                        isFallbackActive = true
+                        fallbackReason = "Dual concurrent recording exceeded camera ISP capacity; fell back to Rear Camera."
+                        LoopCaptureState.update {
+                            it.copy(
+                                activeMode = effectiveMode,
+                                effectiveLensLabel = effectiveLensLabel,
+                                isFallbackActive = true,
+                                fallbackReason = fallbackReason
+                            )
+                        }
+                        serviceScope.launch {
+                            container.repository.logEvent(
+                                type = EventType.HARDWARE_FALLBACK,
+                                title = "Dual camera fallback",
+                                detail = fallbackReason.orEmpty(),
+                                sessionId = activeSessionId
+                            )
                         }
                     }
                 }
+
+                val pPreview = Preview.Builder().build()
+                primaryPreview = pPreview
+                val pRecorder = Recorder.Builder()
+                    .setQualitySelector(qualitySelector)
+                    .build()
+                val pVideo = VideoCapture.withOutput(pRecorder)
+                videoCapture = pVideo
 
                 val selector = if (effectiveMode == CaptureMode.FRONT_VIDEO) {
                     CameraSelector.DEFAULT_FRONT_CAMERA
@@ -631,7 +684,10 @@ class LoopCaptureService : Service(), LifecycleOwner {
                     CameraSelector.DEFAULT_BACK_CAMERA
                 }
                 provider.bindToLifecycle(this, selector, pPreview, pVideo)
+                isPipelineBound = true
+                boundEffectiveMode = effectiveMode
                 attachPreviewsIfBound()
+                resetStreamHealthCounters()
                 startVideoSegment(
                     pVideo,
                     lensLabel = if (effectiveMode == CaptureMode.FRONT_VIDEO) "Front Camera" else "Rear Camera",
@@ -697,8 +753,10 @@ class LoopCaptureService : Service(), LifecycleOwner {
                 LoopCaptureState.update { it.copy(statusError = "Unable to create recording file in ${LoopVaultStorage.PUBLIC_ROOT_LABEL}.") }
                 stopCaptureLoop()
             } else if (dualPair != null) {
-                dualPair.secondaryDone = true
-                dualPair.secondarySegIdDeferred.complete(-1L)
+                if (!dualPair.secondarySegIdDeferred.isCompleted) {
+                    dualPair.secondarySegIdDeferred.complete(-1L)
+                }
+                serviceScope.launch { onDualLegDone(dualPair, isPrimary = false, hadError = true) }
             }
             return
         }
@@ -706,11 +764,13 @@ class LoopCaptureService : Service(), LifecycleOwner {
         val outputOptions = FileDescriptorOutputOptions.Builder(pfd).build()
         // In dual-camera mode, rear captures the single live mic stream; front records video-only and
         // gets the exact AAC audio track merged losslessly via MediaExtractor+MediaMuxer after finalize.
+        // Always reassign PendingRecording because CameraX builder methods are immutable.
         val attachAudio = hasMicPermission() && isPrimary
-        val pending = capture.output.prepareRecording(this, outputOptions).apply {
-            if (attachAudio) {
-                withAudioEnabled()
-            }
+        val basePending = capture.output.prepareRecording(this, outputOptions)
+        val pending = if (attachAudio) {
+            basePending.withAudioEnabled()
+        } else {
+            basePending
         }
 
         if (isPrimary) {
@@ -762,10 +822,36 @@ class LoopCaptureService : Service(), LifecycleOwner {
             pending.start(ContextCompat.getMainExecutor(this)) { event ->
                 when (event) {
                     is VideoRecordEvent.Status -> {
+                        val now = System.currentTimeMillis()
+                        val bytes = event.recordingStats.numBytesRecorded
+                        val durNs = event.recordingStats.recordedDurationNanos
                         if (isPrimary) {
                             val amp = event.recordingStats.audioStats.audioAmplitude
                             val db = amplitudeToDb(amp)
                             recordDbSample(db)
+                            if (bytes > primaryLastBytes || durNs > primaryLastDurationNs) {
+                                primaryLastBytes = bytes
+                                primaryLastDurationNs = durNs
+                                primaryLastAdvanceMs = now
+                            }
+                            LoopCaptureState.update {
+                                it.copy(
+                                    primaryBytesRecorded = bytes,
+                                    primaryActive = (now - primaryLastAdvanceMs) < 3_000L
+                                )
+                            }
+                        } else {
+                            if (bytes > secondaryLastBytes || durNs > secondaryLastDurationNs) {
+                                secondaryLastBytes = bytes
+                                secondaryLastDurationNs = durNs
+                                secondaryLastAdvanceMs = now
+                            }
+                            LoopCaptureState.update {
+                                it.copy(
+                                    secondaryBytesRecorded = bytes,
+                                    secondaryActive = (now - secondaryLastAdvanceMs) < 3_000L
+                                )
+                            }
                         }
                     }
                     is VideoRecordEvent.Finalize -> {
@@ -791,19 +877,10 @@ class LoopCaptureService : Service(), LifecycleOwner {
                             )
 
                             if (dualPair != null) {
-                                if (isPrimary) dualPair.primaryDone = true else dualPair.secondaryDone = true
-                                if (dualPair.primaryDone && dualPair.secondaryDone && !dualPair.mergeHandled) {
-                                    dualPair.mergeHandled = true
-                                    if (activeDualPair === dualPair) activeDualPair = null
-                                    mergeDualAudioIfAvailable(dualPair)
-                                    if (shouldContinueLoop) {
-                                        if (event.hasError()) delay(800L)
-                                        startPipelineAndSegment()
-                                    }
-                                }
-                            } else if (isPrimary && shouldContinueLoop) {
+                                onDualLegDone(dualPair, isPrimary = isPrimary, hadError = event.hasError())
+                            } else if (isPrimary && shouldContinueLoop && !pausedForCall) {
                                 if (event.hasError()) delay(800L)
-                                startPipelineAndSegment()
+                                startPipelineAndSegment(forceRebind = event.hasError())
                             }
                         }
                     }
@@ -820,10 +897,10 @@ class LoopCaptureService : Service(), LifecycleOwner {
                 LoopCaptureState.update { it.copy(statusError = "Recording failed: ${e.localizedMessage}") }
                 stopCaptureLoop()
             } else if (dualPair != null) {
-                dualPair.secondaryDone = true
                 if (!dualPair.secondarySegIdDeferred.isCompleted) {
                     dualPair.secondarySegIdDeferred.complete(-1L)
                 }
+                serviceScope.launch { onDualLegDone(dualPair, isPrimary = false, hadError = true) }
             }
             return
         }
@@ -832,6 +909,27 @@ class LoopCaptureService : Service(), LifecycleOwner {
             activeRecording = recording
         } else {
             activeSecondaryRecording = recording
+        }
+    }
+
+    private suspend fun onDualLegDone(dualPair: DualPairState, isPrimary: Boolean, hadError: Boolean) {
+        if (isPrimary) {
+            dualPair.primaryDone = true
+            dualPair.primaryError = dualPair.primaryError || hadError
+        } else {
+            dualPair.secondaryDone = true
+            dualPair.secondaryError = dualPair.secondaryError || hadError
+        }
+        if (dualPair.primaryDone && dualPair.secondaryDone && !dualPair.mergeHandled) {
+            dualPair.mergeHandled = true
+            if (activeDualPair === dualPair) activeDualPair = null
+            mergeDualAudioIfAvailable(dualPair)
+            if (shouldContinueLoop && !pausedForCall) {
+                val shouldRebind = dualPair.primaryError || dualPair.secondaryError || pendingStallRebind
+                pendingStallRebind = false
+                if (shouldRebind) delay(800L)
+                startPipelineAndSegment(forceRebind = shouldRebind)
+            }
         }
     }
 
@@ -1098,11 +1196,39 @@ class LoopCaptureService : Service(), LifecycleOwner {
                     it.copy(
                         sessionElapsedMs = sessionElapsed,
                         segmentElapsedMs = segmentElapsed,
-                        segmentTargetMs = targetMs
+                        segmentTargetMs = targetMs,
+                        primaryActive = if (primaryLastAdvanceMs > 0L) (now - primaryLastAdvanceMs) < 3_000L else false,
+                        secondaryActive = if (secondaryLastAdvanceMs > 0L) (now - secondaryLastAdvanceMs) < 3_000L else false
                     )
                 }
 
                 checkPhoneCallState()
+
+                // Auto-recover if the front camera stalls in dual mode while rear keeps writing frames.
+                if (!pausedForCall &&
+                    effectiveMode == CaptureMode.DUAL_VIDEO &&
+                    activeDualPair != null &&
+                    segmentStartMs > 0L &&
+                    segmentElapsed > 6_000L &&
+                    !pendingStallRebind
+                ) {
+                    val rearFlowing = (now - primaryLastAdvanceMs) < 3_000L
+                    val frontStalled = (now - secondaryLastAdvanceMs) > 6_000L
+                    if (rearFlowing && frontStalled && dualStallRecoveries < 2) {
+                        dualStallRecoveries++
+                        forceDualLowQuality = true
+                        pendingStallRebind = true
+                        serviceScope.launch {
+                            container.repository.logEvent(
+                                type = EventType.HARDWARE_FALLBACK,
+                                title = "Front camera stalled — recovering",
+                                detail = "Front video stopped advancing frames; rebinding dual cameras at SD+SD without preview streams (attempt $dualStallRecoveries/2).",
+                                sessionId = activeSessionId
+                            )
+                        }
+                        rotateSegment()
+                    }
+                }
 
                 if (!pausedForCall && segmentStartMs > 0L && segmentElapsed >= targetMs) {
                     rotateSegment()
@@ -1465,6 +1591,8 @@ class LoopCaptureService : Service(), LifecycleOwner {
             cameraProvider?.unbindAll()
         } catch (_: Exception) {
         }
+        isPipelineBound = false
+        boundEffectiveMode = null
         primaryPreview = null
         secondaryPreview = null
         videoCapture = null

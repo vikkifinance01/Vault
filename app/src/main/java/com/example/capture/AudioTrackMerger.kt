@@ -93,36 +93,52 @@ object AudioTrackMerger {
             // Copy all encoded video frames from front camera MP4.
             videoExtractor.selectTrack(videoTrackIndex)
             var lastVideoPtsUs = 0L
+            var videoFrameCount = 0
             while (true) {
                 buffer.clear()
                 val sampleSize = videoExtractor.readSampleData(buffer, 0)
                 if (sampleSize < 0) break
-                val sampleTimeUs = videoExtractor.sampleTime.coerceAtLeast(0L)
+                val rawTimeUs = videoExtractor.sampleTime.coerceAtLeast(0L)
+                val sampleTimeUs = if (videoFrameCount == 0) rawTimeUs else rawTimeUs.coerceAtLeast(lastVideoPtsUs)
                 bufferInfo.offset = 0
                 bufferInfo.size = sampleSize
                 bufferInfo.presentationTimeUs = sampleTimeUs
                 bufferInfo.flags = extractorFlagsToCodecFlags(videoExtractor.sampleFlags)
                 mediaMuxer.writeSampleData(muxVideoTrack, buffer, bufferInfo)
                 lastVideoPtsUs = sampleTimeUs
+                videoFrameCount++
                 videoExtractor.advance()
             }
 
-            val maxAudioPtsUs = maxOf(videoDurationUs, lastVideoPtsUs + 50_000L)
+            if (videoFrameCount == 0) {
+                Log.w(TAG, "No video frames found in front recording; skipping merge.")
+                mediaMuxer.release()
+                muxer = null
+                outputPfd?.close()
+                outputPfd = null
+                LoopVaultStorage.delete(context, target.location)
+                return null
+            }
+
+            val maxAudioPtsUs = if (lastVideoPtsUs > 0L) lastVideoPtsUs + 50_000L else videoDurationUs
 
             // Copy encoded AAC audio samples from rear camera MP4 up to front video length.
             audioExtractor.selectTrack(audioTrackIndex)
             var wroteAudio = false
+            var lastAudioPtsUs = 0L
             while (true) {
                 buffer.clear()
                 val sampleSize = audioExtractor.readSampleData(buffer, 0)
                 if (sampleSize < 0) break
-                val sampleTimeUs = audioExtractor.sampleTime.coerceAtLeast(0L)
-                if (sampleTimeUs > maxAudioPtsUs) break
+                val rawTimeUs = audioExtractor.sampleTime.coerceAtLeast(0L)
+                if (rawTimeUs > maxAudioPtsUs) break
+                val sampleTimeUs = if (!wroteAudio) rawTimeUs else rawTimeUs.coerceAtLeast(lastAudioPtsUs)
                 bufferInfo.offset = 0
                 bufferInfo.size = sampleSize
                 bufferInfo.presentationTimeUs = sampleTimeUs
                 bufferInfo.flags = extractorFlagsToCodecFlags(audioExtractor.sampleFlags)
                 mediaMuxer.writeSampleData(muxAudioTrack, buffer, bufferInfo)
+                lastAudioPtsUs = sampleTimeUs
                 wroteAudio = true
                 audioExtractor.advance()
             }

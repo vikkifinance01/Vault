@@ -209,8 +209,11 @@ fun ConsoleScreen(
                 modifier = Modifier.fillMaxWidth(),
                 containerColor = MaterialTheme.colorScheme.surface
             ) {
+                val isDualRecording = isRecording &&
+                    uiState.telemetry.activeMode == CaptureMode.DUAL_VIDEO
                 val showVideoPreview = isRecording &&
-                    uiState.telemetry.activeMode != CaptureMode.AUDIO_ONLY
+                    uiState.telemetry.activeMode != CaptureMode.AUDIO_ONLY &&
+                    !isDualRecording
 
                 Box(
                     modifier = Modifier
@@ -220,7 +223,34 @@ fun ConsoleScreen(
                         .background(MaterialTheme.colorScheme.surfaceContainerLowest),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (showVideoPreview) {
+                    if (isDualRecording) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 14.dp, vertical = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = "DUAL BACKGROUND CAPTURE",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            DualStreamHealthCard(
+                                title = "Rear Camera",
+                                subtitle = "Video + Live Audio",
+                                bytesRecorded = uiState.telemetry.primaryBytesRecorded,
+                                isActive = uiState.telemetry.primaryActive,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            DualStreamHealthCard(
+                                title = "Front Camera",
+                                subtitle = "Video + Audio merged on save",
+                                bytesRecorded = uiState.telemetry.secondaryBytesRecorded,
+                                isActive = uiState.telemetry.secondaryActive,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    } else if (showVideoPreview) {
                         DisposableEffect(Unit) {
                             onDispose {
                                 LoopCaptureState.setPrimaryPreviewProvider(null)
@@ -237,28 +267,6 @@ fun ConsoleScreen(
                             },
                             modifier = Modifier.fillMaxSize()
                         )
-
-                        if (uiState.telemetry.activeMode == CaptureMode.DUAL_VIDEO) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(10.dp)
-                                    .size(width = 88.dp, height = 118.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                            ) {
-                                AndroidView(
-                                    factory = { ctx ->
-                                        PreviewView(ctx).apply {
-                                            scaleType = PreviewView.ScaleType.FILL_CENTER
-                                            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                                            LoopCaptureState.setSecondaryPreviewProvider(surfaceProvider)
-                                        }
-                                    },
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            }
-                        }
                     } else {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -438,6 +446,64 @@ fun ConsoleScreen(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DualStreamHealthCard(
+    title: String,
+    subtitle: String,
+    bytesRecorded: Long,
+    isActive: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .padding(horizontal = 14.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            BreathingRecDot(isActive = isActive, size = 10.dp)
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        Column(
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = Formatters.bytesLabel(bytesRecorded),
+                style = TabularMetricStyle.copy(
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            )
+            Text(
+                text = if (isActive) "Writing" else if (bytesRecorded > 0L) "Waiting" else "Starting",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
