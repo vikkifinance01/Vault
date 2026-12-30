@@ -32,10 +32,15 @@ object LoopVaultStorage {
     const val ROOT_FOLDER_NAME = ".LoopVault"
     private const val FALLBACK_FOLDER_NAME = "LoopVault"
     const val RECORDINGS_SUBFOLDER = "recordings"
+    const val CALL_RECORDINGS_SUBFOLDER = "call_recordings"
     const val CSV_SUBFOLDER = "activity_csv"
+    const val XLSX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     const val PUBLIC_ROOT_LABEL = "Documents/$ROOT_FOLDER_NAME"
     const val PUBLIC_RECORDINGS_LABEL = "$PUBLIC_ROOT_LABEL/$RECORDINGS_SUBFOLDER"
     const val PUBLIC_CSV_LABEL = "$PUBLIC_ROOT_LABEL/$CSV_SUBFOLDER"
+
+    fun dateFolderLabel(dateKey: String): String = "$PUBLIC_ROOT_LABEL/$dateKey"
+    fun callRecordingsFolderLabel(dateKey: String): String = "$PUBLIC_ROOT_LABEL/$dateKey/$CALL_RECORDINGS_SUBFOLDER"
 
     private val recordingsRelativePath: String =
         "${Environment.DIRECTORY_DOCUMENTS}/$ROOT_FOLDER_NAME/$RECORDINGS_SUBFOLDER/"
@@ -45,6 +50,12 @@ object LoopVaultStorage {
         "${Environment.DIRECTORY_DOCUMENTS}/$ROOT_FOLDER_NAME/$CSV_SUBFOLDER/"
     private val csvFallbackRelativePath: String =
         "${Environment.DIRECTORY_DOCUMENTS}/$FALLBACK_FOLDER_NAME/$CSV_SUBFOLDER/"
+
+    private fun dateRelativePath(dateKey: String, root: String = ROOT_FOLDER_NAME): String =
+        "${Environment.DIRECTORY_DOCUMENTS}/$root/$dateKey/"
+
+    private fun callRecordingsRelativePath(dateKey: String, root: String = ROOT_FOLDER_NAME): String =
+        "${Environment.DIRECTORY_DOCUMENTS}/$root/$dateKey/$CALL_RECORDINGS_SUBFOLDER/"
 
     fun isContentUri(location: String): Boolean = location.startsWith("content://")
 
@@ -193,6 +204,134 @@ object LoopVaultStorage {
             mimeType = "text/csv",
             legacyFile = file
         )
+    }
+
+    fun writeDailyExcel(
+        context: Context,
+        dateKey: String,
+        fileName: String,
+        xlsxBytes: ByteArray
+    ): StorageTarget {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val primaryRel = dateRelativePath(dateKey, ROOT_FOLDER_NAME)
+            val fallbackRel = dateRelativePath(dateKey, FALLBACK_FOLDER_NAME)
+            val existingUri = findMediaStoreFile(context, collection, fileName, primaryRel)
+                ?: findMediaStoreFile(context, collection, fileName, fallbackRel)
+            val targetUri = existingUri
+                ?: insertMediaStoreFile(context, collection, fileName, XLSX_MIME_TYPE, primaryRel)
+                    ?.also { ensureNoMediaFile(context, collection, primaryRel) }
+                ?: insertMediaStoreFile(context, collection, fileName, XLSX_MIME_TYPE, fallbackRel)
+                    ?.also { ensureNoMediaFile(context, collection, fallbackRel) }
+            if (targetUri != null) {
+                try {
+                    context.contentResolver.openOutputStream(targetUri, "wt")?.use { os ->
+                        os.write(xlsxBytes)
+                        os.flush()
+                    }
+                    if (existingUri == null) {
+                        val done = ContentValues().apply {
+                            put(MediaStore.MediaColumns.IS_PENDING, 0)
+                        }
+                        context.contentResolver.update(targetUri, done, null, null)
+                    }
+                    return StorageTarget(
+                        location = targetUri.toString(),
+                        displayName = fileName,
+                        mimeType = XLSX_MIME_TYPE,
+                        uri = targetUri
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
+        val dir = legacyDocumentsDir(context, dateKey)
+        ensureLegacyNoMedia(dir)
+        val file = File(dir, fileName)
+        file.writeBytes(xlsxBytes)
+        return StorageTarget(
+            location = file.absolutePath,
+            displayName = fileName,
+            mimeType = XLSX_MIME_TYPE,
+            legacyFile = file
+        )
+    }
+
+    fun createCallRecordingTarget(
+        context: Context,
+        dateKey: String,
+        displayName: String,
+        mimeType: String = "audio/mp4"
+    ): StorageTarget {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val primaryRel = callRecordingsRelativePath(dateKey, ROOT_FOLDER_NAME)
+            val fallbackRel = callRecordingsRelativePath(dateKey, FALLBACK_FOLDER_NAME)
+            val uri = insertMediaStoreFile(context, collection, displayName, mimeType, primaryRel)
+                ?.also { ensureNoMediaFile(context, collection, primaryRel) }
+                ?: insertMediaStoreFile(context, collection, displayName, mimeType, fallbackRel)
+                    ?.also { ensureNoMediaFile(context, collection, fallbackRel) }
+            if (uri != null) {
+                return StorageTarget(
+                    location = uri.toString(),
+                    displayName = displayName,
+                    mimeType = mimeType,
+                    uri = uri
+                )
+            }
+        }
+        val dir = legacyDocumentsDir(context, "$dateKey/$CALL_RECORDINGS_SUBFOLDER")
+        ensureLegacyNoMedia(dir)
+        val file = File(dir, displayName)
+        return StorageTarget(
+            location = file.absolutePath,
+            displayName = displayName,
+            mimeType = mimeType,
+            legacyFile = file
+        )
+    }
+
+    fun copyUriToCallRecordingFolder(
+        context: Context,
+        dateKey: String,
+        sourceUri: Uri
+    ): StorageTarget? {
+        val originalName = displayName(context, sourceUri.toString())
+            .replace(Regex("""[\\/:*?"<>|]"""), "_")
+            .ifBlank { "call_${System.currentTimeMillis()}.m4a" }
+        val mime = context.contentResolver.getType(sourceUri) ?: "audio/mp4"
+        val target = createCallRecordingTarget(context, dateKey, originalName, mime)
+        return try {
+            val input = context.contentResolver.openInputStream(sourceUri) ?: run {
+                delete(context, target.location)
+                return null
+            }
+            val output = when {
+                target.uri != null -> context.contentResolver.openOutputStream(target.uri, "wt")
+                target.legacyFile != null -> target.legacyFile.outputStream()
+                else -> null
+            } ?: run {
+                input.close()
+                delete(context, target.location)
+                return null
+            }
+            input.use { fis ->
+                output.use { fos ->
+                    fis.copyTo(fos)
+                    fos.flush()
+                }
+            }
+            finalizePending(context, target)
+            if (byteSize(context, target.location) <= 0L) {
+                delete(context, target.location)
+                null
+            } else {
+                target
+            }
+        } catch (_: Exception) {
+            delete(context, target.location)
+            null
+        }
     }
 
     fun exists(context: Context, location: String?): Boolean {

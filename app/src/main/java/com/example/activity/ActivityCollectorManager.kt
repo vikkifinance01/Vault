@@ -28,11 +28,13 @@ object ActivityCollectorManager {
             Manifest.permission.READ_CALL_LOG
         ) == PackageManager.PERMISSION_GRANTED
         val usageGranted = isUsageAccessGranted(context)
+        val locationGranted = LocationSnapshotCollector.hasLocationPermission(context)
 
         return ActivityCollectorStatus(
             notificationListenerEnabled = notifEnabled,
             callLogPermissionGranted = callLogGranted,
-            usageAccessGranted = usageGranted
+            usageAccessGranted = usageGranted,
+            locationPermissionGranted = locationGranted
         )
     }
 

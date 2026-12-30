@@ -37,6 +37,7 @@ class SettingsRepository(private val context: Context) {
         val LOG_NOTIFICATIONS_ENABLED = booleanPreferencesKey("log_notifications_enabled")
         val LOG_CALLS_ENABLED = booleanPreferencesKey("log_calls_enabled")
         val LOG_APP_USAGE_ENABLED = booleanPreferencesKey("log_app_usage_enabled")
+        val LOG_LOCATION_ENABLED = booleanPreferencesKey("log_location_enabled")
         val KEEP_ALL_RECORDINGS = booleanPreferencesKey("keep_all_recordings")
         val IS_CAPTURE_DESIRED = booleanPreferencesKey("is_capture_desired")
         val HAS_PROMPTED_PERMISSIONS = booleanPreferencesKey("has_prompted_permissions")
@@ -70,6 +71,7 @@ class SettingsRepository(private val context: Context) {
             logNotificationsEnabled = prefs[Keys.LOG_NOTIFICATIONS_ENABLED] ?: true,
             logCallsEnabled = prefs[Keys.LOG_CALLS_ENABLED] ?: true,
             logAppUsageEnabled = prefs[Keys.LOG_APP_USAGE_ENABLED] ?: true,
+            logLocationEnabled = prefs[Keys.LOG_LOCATION_ENABLED] ?: true,
             keepAllRecordings = prefs[Keys.KEEP_ALL_RECORDINGS] ?: true,
             isCaptureDesired = prefs[Keys.IS_CAPTURE_DESIRED] ?: false,
             hasPromptedInitialPermissions = prefs[Keys.HAS_PROMPTED_PERMISSIONS] ?: false
@@ -165,6 +167,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updateLogAppUsageEnabled(enabled: Boolean) {
         context.loopVaultDataStore.edit { it[Keys.LOG_APP_USAGE_ENABLED] = enabled }
+    }
+
+    suspend fun updateLogLocationEnabled(enabled: Boolean) {
+        context.loopVaultDataStore.edit { it[Keys.LOG_LOCATION_ENABLED] = enabled }
     }
 
     suspend fun updateKeepAllRecordings(enabled: Boolean) {

@@ -1,6 +1,8 @@
 package com.example.ui.logs
 
 import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,6 +28,7 @@ import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.CloudQueue
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.PhoneInTalk
 import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Sync
@@ -82,6 +85,14 @@ fun LogsScreen(
     var selectedSegment by remember { mutableStateOf<MediaSegment?>(null) }
     var segmentPendingDelete by remember { mutableStateOf<MediaSegment?>(null) }
 
+    val importCallLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importCallRecording(uri)
+        }
+    }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -121,7 +132,7 @@ fun LogsScreen(
                             color = MaterialTheme.colorScheme.onBackground
                         )
                         Text(
-                            text = "${uiState.clipCountForDay} clips · ${uiState.activityCountForDay} events · ${Formatters.bytesLabel(uiState.totalLocalBytes)} on device",
+                            text = "${uiState.clipCountForDay} clips · ${uiState.locationCountForDay} loc · ${uiState.callRecordingCountForDay} call rec · ${Formatters.bytesLabel(uiState.totalLocalBytes)}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -173,7 +184,7 @@ fun LogsScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Local: ${LoopVaultStorage.PUBLIC_ROOT_LABEL} · Drive: ${uiState.settings.driveFolderName}/${uiState.selectedDateKey}",
+                                text = "Local: ${LoopVaultStorage.dateFolderLabel(uiState.selectedDateKey)}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -197,7 +208,7 @@ fun LogsScreen(
                     val csv = uiState.dailyCsv
                     val (badgeText, badgeIcon, badgeTint, badgeBg) = when (csv?.uploadStatus) {
                         UploadStatus.SYNCED.name -> LogsQuad(
-                            "CSV Synced",
+                            "Excel Synced",
                             Icons.Outlined.CloudDone,
                             MaterialTheme.colorScheme.tertiary,
                             MaterialTheme.colorScheme.tertiaryContainer
@@ -215,21 +226,25 @@ fun LogsScreen(
                             MaterialTheme.colorScheme.errorContainer
                         )
                         else -> LogsQuad(
-                            "Local CSV",
+                            "Local Excel",
                             Icons.Outlined.Download,
                             MaterialTheme.colorScheme.onSurfaceVariant,
                             MaterialTheme.colorScheme.surfaceContainerHigh
                         )
                     }
 
+                    val totalWorkbookRows = uiState.clipCountForDay +
+                        uiState.activityCountForDay +
+                        uiState.locationCountForDay +
+                        uiState.callRecordingCountForDay
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "${uiState.clipCountForDay + uiState.activityCountForDay} CSV rows · ${
-                                if (csv != null && csv.byteSize > 0L) Formatters.bytesLabel(csv.byteSize) else "Auto-saved daily"
+                            text = "$totalWorkbookRows rows · 5 sheets · ${
+                                if (csv != null && csv.byteSize > 0L) Formatters.bytesLabel(csv.byteSize) else "Auto-saved .xlsx"
                             }",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurface
@@ -257,21 +272,21 @@ fun LogsScreen(
                                 val path = csv?.localPath
                                 if (path.isNullOrBlank() || !LoopVaultStorage.exists(context, path)) {
                                     viewModel.exportCsvNow()
-                                    onShowMessage("Preparing daily CSV — tap Share again in a moment.")
+                                    onShowMessage("Preparing daily Excel workbook — tap Share again in a moment.")
                                 } else {
                                     val uri = LoopVaultStorage.toShareUri(context, path)
                                     if (uri == null) {
-                                        onShowMessage("Unable to share CSV.")
+                                        onShowMessage("Unable to share Excel file.")
                                     } else {
                                         try {
                                             val share = Intent(Intent.ACTION_SEND).apply {
-                                                type = "text/csv"
+                                                type = LoopVaultStorage.XLSX_MIME_TYPE
                                                 putExtra(Intent.EXTRA_STREAM, uri)
                                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                             }
-                                            context.startActivity(Intent.createChooser(share, "Share daily CSV"))
+                                            context.startActivity(Intent.createChooser(share, "Share daily Excel (.xlsx)"))
                                         } catch (e: Exception) {
-                                            onShowMessage(e.localizedMessage ?: "Unable to share CSV.")
+                                            onShowMessage(e.localizedMessage ?: "Unable to share Excel file.")
                                         }
                                     }
                                 }
@@ -282,7 +297,7 @@ fun LogsScreen(
                         ) {
                             Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Share CSV")
+                            Text("Share .xlsx")
                         }
                         Button(
                             onClick = { viewModel.uploadDailyFolderNow() },
@@ -294,6 +309,18 @@ fun LogsScreen(
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Upload")
                         }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { importCallLauncher.launch(arrayOf("audio/*")) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("import_call_recording_button")
+                    ) {
+                        Icon(Icons.Outlined.PhoneInTalk, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Import Call Recording into Date Folder")
                     }
                 }
             }
@@ -358,6 +385,14 @@ fun LogsScreen(
                         is LogsTimelineItem.ActivityItem -> ActivityTimelineCard(
                             entry = item.entry,
                             onDelete = { viewModel.deleteEntry(item.entry) }
+                        )
+                        is LogsTimelineItem.LocationItem -> LocationTimelineCard(
+                            entry = item.entry,
+                            onDelete = { viewModel.deleteLocation(item.entry) }
+                        )
+                        is LogsTimelineItem.CallRecordingItem -> CallRecordingTimelineCard(
+                            entry = item.entry,
+                            onDelete = { viewModel.deleteCallRecording(item.entry) }
                         )
                     }
                 }

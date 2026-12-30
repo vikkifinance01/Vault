@@ -64,7 +64,8 @@ enum class ActivityDirection(val label: String) {
 data class ActivityCollectorStatus(
     val notificationListenerEnabled: Boolean = false,
     val callLogPermissionGranted: Boolean = false,
-    val usageAccessGranted: Boolean = false
+    val usageAccessGranted: Boolean = false,
+    val locationPermissionGranted: Boolean = false
 )
 
 data class MicDeviceInfo(
@@ -102,6 +103,7 @@ data class RecorderSettings(
     val logNotificationsEnabled: Boolean = true,
     val logCallsEnabled: Boolean = true,
     val logAppUsageEnabled: Boolean = true,
+    val logLocationEnabled: Boolean = true,
     val keepAllRecordings: Boolean = true,
     val isCaptureDesired: Boolean = false,
     val hasPromptedInitialPermissions: Boolean = false

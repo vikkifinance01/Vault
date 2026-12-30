@@ -1,19 +1,26 @@
 package com.example.ui.logs
 
 import android.content.Context
+import android.media.MediaMetadataRetriever
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.activity.ActivityClassifier
 import com.example.activity.ActivityCollectorManager
+import com.example.activity.LocationSnapshotCollector
 import com.example.data.db.ActivityLogEntry
+import com.example.data.db.CallRecordingEntry
 import com.example.data.db.DailyCsvRecord
+import com.example.data.db.LocationLogEntry
 import com.example.data.db.MediaSegment
 import com.example.data.model.ActivityCategory
 import com.example.data.model.ActivityCollectorStatus
 import com.example.data.model.RecorderSettings
 import com.example.data.model.UploadStatus
+import com.example.data.storage.LoopVaultStorage
 import com.example.di.AppContainer
 import com.example.drive.DriveSyncScheduler
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +32,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -43,13 +51,25 @@ sealed interface LogsTimelineItem {
         override val stableKey: String = "activity_${entry.id}"
         override val timestampMs: Long = entry.timestampMs
     }
+
+    data class LocationItem(val entry: LocationLogEntry) : LogsTimelineItem {
+        override val stableKey: String = "loc_${entry.id}"
+        override val timestampMs: Long = entry.timestampMs
+    }
+
+    data class CallRecordingItem(val entry: CallRecordingEntry) : LogsTimelineItem {
+        override val stableKey: String = "call_rec_${entry.id}"
+        override val timestampMs: Long = entry.startTimeMs
+    }
 }
 
 enum class LogsFilter(val label: String) {
     ALL("All"),
     CLIPS("Clips"),
-    PAYMENTS("Payments"),
     CALLS("Calls"),
+    CALL_RECORDINGS("Call Audio"),
+    LOCATIONS("Locations"),
+    PAYMENTS("Payments"),
     MESSAGES("Messages"),
     APP_USAGE("Apps"),
     RECORDER("Recorder")
@@ -63,6 +83,8 @@ data class LogsUiState(
     val filterCounts: Map<LogsFilter, Int> = emptyMap(),
     val clipCountForDay: Int = 0,
     val activityCountForDay: Int = 0,
+    val locationCountForDay: Int = 0,
+    val callRecordingCountForDay: Int = 0,
     val totalLocalBytes: Long = 0L,
     val dailyCsv: DailyCsvRecord? = null,
     val collectorStatus: ActivityCollectorStatus = ActivityCollectorStatus(),
@@ -87,6 +109,14 @@ class LogsViewModel(
         container.repository.observeActivitiesByDate(dateKey)
     }
 
+    private val locationsForDateFlow = _selectedDateKey.flatMapLatest { dateKey ->
+        container.repository.observeLocationsByDate(dateKey)
+    }
+
+    private val callRecordingsForDateFlow = _selectedDateKey.flatMapLatest { dateKey ->
+        container.repository.observeCallRecordingsByDate(dateKey)
+    }
+
     private val csvForDateFlow = _selectedDateKey.flatMapLatest { dateKey ->
         container.repository.observeDailyCsvByDate(dateKey)
     }
@@ -98,9 +128,14 @@ class LogsViewModel(
         val isSyncing: Boolean
     )
 
-    private data class DataBundle(
+    private data class RecordsBundle(
         val segments: List<MediaSegment>,
         val activities: List<ActivityLogEntry>,
+        val locations: List<LocationLogEntry>,
+        val callRecordings: List<CallRecordingEntry>
+    )
+
+    private data class StorageBundle(
         val csv: DailyCsvRecord?,
         val totalLocalBytes: Long,
         val settings: RecorderSettings
@@ -113,20 +148,29 @@ class LogsViewModel(
         combine(
             container.repository.segmentsFlow,
             entriesForDateFlow,
+            locationsForDateFlow,
+            callRecordingsForDateFlow
+        ) { segments, activities, locations, callRecs ->
+            RecordsBundle(segments, activities, locations, callRecs)
+        },
+        combine(
             csvForDateFlow,
             container.repository.totalLocalBytesFlow,
             container.settingsRepository.settingsFlow
-        ) { segments, activities, csv, bytes, settings ->
-            DataBundle(segments, activities, csv, bytes, settings)
+        ) { csv, bytes, settings ->
+            StorageBundle(csv, bytes, settings)
         }
-    ) { meta, data ->
+    ) { meta, rec, storage ->
         val (dayStart, dayEnd) = dayBoundsMillis(meta.dateKey)
-        val daySegments = data.segments.filter { it.startTimeMs in dayStart..dayEnd }
-        val dayActivities = data.activities
+        val daySegments = rec.segments.filter { it.startTimeMs in dayStart..dayEnd }
 
-        val merged = buildList(daySegments.size + dayActivities.size) {
+        val merged = buildList(
+            daySegments.size + rec.activities.size + rec.locations.size + rec.callRecordings.size
+        ) {
             daySegments.forEach { add(LogsTimelineItem.ClipItem(it)) }
-            dayActivities.forEach { add(LogsTimelineItem.ActivityItem(it)) }
+            rec.activities.forEach { add(LogsTimelineItem.ActivityItem(it)) }
+            rec.locations.forEach { add(LogsTimelineItem.LocationItem(it)) }
+            rec.callRecordings.forEach { add(LogsTimelineItem.CallRecordingItem(it)) }
         }.sortedByDescending { it.timestampMs }
 
         val counts = LogsFilter.entries.associateWith { filter ->
@@ -141,11 +185,13 @@ class LogsViewModel(
             allItemsForDay = merged,
             filterCounts = counts,
             clipCountForDay = daySegments.size,
-            activityCountForDay = dayActivities.size,
-            totalLocalBytes = data.totalLocalBytes,
-            dailyCsv = data.csv,
+            activityCountForDay = rec.activities.size,
+            locationCountForDay = rec.locations.size,
+            callRecordingCountForDay = rec.callRecordings.size,
+            totalLocalBytes = storage.totalLocalBytes,
+            dailyCsv = storage.csv,
             collectorStatus = meta.collectorStatus,
-            settings = data.settings,
+            settings = storage.settings,
             isSyncing = meta.isSyncing
         )
     }.stateIn(
@@ -157,8 +203,10 @@ class LogsViewModel(
     private fun matchesFilter(item: LogsTimelineItem, filter: LogsFilter): Boolean = when (filter) {
         LogsFilter.ALL -> true
         LogsFilter.CLIPS -> item is LogsTimelineItem.ClipItem
-        LogsFilter.PAYMENTS -> item is LogsTimelineItem.ActivityItem && item.entry.category == ActivityCategory.PAYMENT.name
         LogsFilter.CALLS -> item is LogsTimelineItem.ActivityItem && item.entry.category == ActivityCategory.CALL.name
+        LogsFilter.CALL_RECORDINGS -> item is LogsTimelineItem.CallRecordingItem
+        LogsFilter.LOCATIONS -> item is LogsTimelineItem.LocationItem
+        LogsFilter.PAYMENTS -> item is LogsTimelineItem.ActivityItem && item.entry.category == ActivityCategory.PAYMENT.name
         LogsFilter.MESSAGES -> item is LogsTimelineItem.ActivityItem && item.entry.category == ActivityCategory.MESSAGE.name
         LogsFilter.APP_USAGE -> item is LogsTimelineItem.ActivityItem && item.entry.category == ActivityCategory.APP_USAGE.name
         LogsFilter.RECORDER -> item is LogsTimelineItem.ActivityItem && item.entry.category == ActivityCategory.RECORDER.name
@@ -198,6 +246,7 @@ class LogsViewModel(
 
             var addedCalls = 0
             var addedUsage = 0
+            var capturedLocation = false
             if (settings.logCallsEnabled) {
                 addedCalls = ActivityCollectorManager.syncCallLogs(
                     context = appContext,
@@ -214,6 +263,12 @@ class LogsViewModel(
                     dayEndMs = dayEnd
                 )
             }
+            if (settings.logLocationEnabled && LocationSnapshotCollector.hasLocationPermission(appContext)) {
+                LocationSnapshotCollector.captureSnapshot(appContext, "Manual sync")?.let { loc ->
+                    container.repository.insertLocationLog(loc)
+                    capturedLocation = true
+                }
+            }
 
             val exported = container.csvExporter.exportDate(dateKey)
             val driveReady = !settings.driveAccountEmail.isNullOrBlank()
@@ -227,10 +282,60 @@ class LogsViewModel(
             _isSyncing.value = false
             _snackbarEvents.emit(
                 buildString {
-                    append("Synced $addedCalls call(s), $addedUsage app(s). CSV ready (${exported.rowCount} rows).")
+                    append("Synced $addedCalls call(s), $addedUsage app(s)")
+                    if (capturedLocation) append(", 1 location")
+                    append(". Excel ready (${exported.rowCount} rows).")
                     if (driveReady) append(" Drive sync triggered.")
                 }
             )
+        }
+    }
+
+    fun importCallRecording(sourceUri: Uri) {
+        viewModelScope.launch {
+            _isSyncing.value = true
+            val dateKey = _selectedDateKey.value
+            val copied = withContext(Dispatchers.IO) {
+                LoopVaultStorage.copyUriToCallRecordingFolder(appContext, dateKey, sourceUri)
+            }
+            if (copied == null) {
+                _isSyncing.value = false
+                _snackbarEvents.emit("Could not copy call recording into date folder.")
+                return@launch
+            }
+            val (durationMs, sizeBytes) = withContext(Dispatchers.IO) {
+                val retriever = MediaMetadataRetriever()
+                val dur = try {
+                    retriever.setDataSource(appContext, Uri.parse(copied.location))
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                } catch (_: Exception) {
+                    0L
+                } finally {
+                    try {
+                        retriever.release()
+                    } catch (_: Exception) {
+                    }
+                }
+                dur to LoopVaultStorage.byteSize(appContext, copied.location)
+            }
+            val now = System.currentTimeMillis()
+            val entry = CallRecordingEntry(
+                uniqueKey = "callrec_${dateKey}_${copied.displayName}",
+                dateKey = dateKey,
+                startTimeMs = now,
+                endTimeMs = if (durationMs > 0L) now + durationMs else null,
+                durationMs = durationMs,
+                contactName = copied.displayName.substringBeforeLast('.'),
+                captureSource = "DIALER_IMPORT",
+                filePath = copied.location,
+                byteSize = sizeBytes,
+                uploadStatus = UploadStatus.QUEUED.name,
+                note = "Imported into ${LoopVaultStorage.callRecordingsFolderLabel(dateKey)}"
+            )
+            container.repository.insertCallRecording(entry)
+            container.csvExporter.exportDate(dateKey)
+            _isSyncing.value = false
+            _snackbarEvents.emit("Saved ${copied.displayName} into $dateKey/call_recordings & Excel.")
         }
     }
 
@@ -239,7 +344,7 @@ class LogsViewModel(
             _isSyncing.value = true
             val record = container.csvExporter.exportDate(_selectedDateKey.value)
             _isSyncing.value = false
-            _snackbarEvents.emit("Saved ${record.rowCount} rows to loopvault_activity_${record.dateKey}.csv")
+            _snackbarEvents.emit("Saved ${record.rowCount} rows to loopvault_activity_${record.dateKey}.xlsx")
         }
     }
 
@@ -264,9 +369,9 @@ class LogsViewModel(
             )
             _snackbarEvents.emit(
                 if (record.rowCount > 0) {
-                    "Queued $dateKey CSV and pending clips for Google Drive."
+                    "Queued $dateKey Excel, call audio & clips for Google Drive."
                 } else {
-                    "Triggered Google Drive upload for pending clips."
+                    "Triggered Google Drive upload for pending files."
                 }
             )
         }
@@ -299,6 +404,24 @@ class LogsViewModel(
     fun deleteEntry(entry: ActivityLogEntry) {
         viewModelScope.launch {
             container.repository.deleteActivityLog(entry.id)
+            if (container.settingsRepository.getCurrent().autoExportDailyCsv) {
+                container.csvExporter.exportDate(entry.dateKey)
+            }
+        }
+    }
+
+    fun deleteLocation(entry: LocationLogEntry) {
+        viewModelScope.launch {
+            container.repository.deleteLocationLog(entry.id)
+            if (container.settingsRepository.getCurrent().autoExportDailyCsv) {
+                container.csvExporter.exportDate(entry.dateKey)
+            }
+        }
+    }
+
+    fun deleteCallRecording(entry: CallRecordingEntry) {
+        viewModelScope.launch {
+            container.repository.deleteCallRecording(entry)
             if (container.settingsRepository.getCurrent().autoExportDailyCsv) {
                 container.csvExporter.exportDate(entry.dateKey)
             }

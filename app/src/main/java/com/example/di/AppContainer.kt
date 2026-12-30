@@ -19,12 +19,16 @@ class AppContainer private constructor(context: Context) {
         eventLogDao = database.eventLogDao(),
         aiInsightDao = database.aiInsightDao(),
         activityLogDao = database.activityLogDao(),
-        dailyCsvDao = database.dailyCsvDao()
+        dailyCsvDao = database.dailyCsvDao(),
+        locationLogDao = database.locationLogDao(),
+        callRecordingDao = database.callRecordingDao()
     )
     val csvExporter: DailyCsvExporter = DailyCsvExporter(
         context = appContext,
         mediaSegmentDao = database.segmentDao(),
         activityLogDao = database.activityLogDao(),
+        locationLogDao = database.locationLogDao(),
+        callRecordingDao = database.callRecordingDao(),
         dailyCsvDao = database.dailyCsvDao()
     )
     val driveClient: DriveUploadClient = DriveUploadClient()

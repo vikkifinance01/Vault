@@ -32,6 +32,7 @@ import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.NotificationsActive
@@ -229,6 +230,23 @@ fun SettingsScreen(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     PermissionRow(
+                        icon = Icons.Outlined.LocationOn,
+                        title = "Location (GPS, Wi-Fi & Tower)",
+                        subtitle = "Logs coordinates, Wi-Fi APs & cell towers in daily Excel.",
+                        granted = collectorStatus.locationPermissionGranted,
+                        actionLabel = "Grant",
+                        testTag = "settings_grant_location",
+                        onClick = {
+                            runtimePermLauncher.launch(
+                                arrayOf(
+                                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                                    Manifest.permission.ACCESS_FINE_LOCATION
+                                )
+                            )
+                        }
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    PermissionRow(
                         icon = Icons.Outlined.Apps,
                         title = "App Usage Stats",
                         subtitle = "Tracks daily foreground time spent in each app.",
@@ -367,24 +385,31 @@ fun SettingsScreen(
                     )
                     SettingSwitchRow(
                         title = "Delete local files after upload",
-                        subtitle = "Removes local recordings and past-day CSVs only after verified Drive upload.",
+                        subtitle = "Removes local recordings and past-day Excel files only after verified Drive upload.",
                         checked = settings.autoPruneAfterUpload,
                         onCheckedChange = viewModel::setAutoPruneAfterUpload,
                         testTag = "toggle_auto_prune"
                     )
                     SettingSwitchRow(
                         title = "Organize by daily Drive folders",
-                        subtitle = "Upload CSVs and recordings into dated YYYY-MM-DD subfolders.",
+                        subtitle = "Upload Excel workbooks, call recordings & clips into YYYY-MM-DD folders.",
                         checked = settings.dailyDriveFolders,
                         onCheckedChange = viewModel::setDailyDriveFolders,
                         testTag = "toggle_daily_drive_folders"
                     )
                     SettingSwitchRow(
-                        title = "Auto-export daily activity CSV",
-                        subtitle = "Keep loopvault_activity_YYYY-MM-DD.csv updated as calls & payments arrive.",
+                        title = "Auto-export daily Excel (.xlsx)",
+                        subtitle = "Saves separate sheets for Recordings, Call Logs, Location Logs, Call Recordings & Activity inside YYYY-MM-DD.",
                         checked = settings.autoExportDailyCsv,
                         onCheckedChange = viewModel::setAutoExportDailyCsv,
                         testTag = "toggle_auto_export_csv"
+                    )
+                    SettingSwitchRow(
+                        title = "Log GPS, Wi-Fi & cell tower",
+                        subtitle = "Capture location snapshots on recording start, segment save & Sync.",
+                        checked = settings.logLocationEnabled,
+                        onCheckedChange = viewModel::setLogLocationEnabled,
+                        testTag = "toggle_log_location"
                     )
                     SettingSwitchRow(
                         title = "Log payment & alert notifications",
@@ -406,6 +431,12 @@ fun SettingsScreen(
                         checked = settings.logAppUsageEnabled,
                         onCheckedChange = viewModel::setLogAppUsageEnabled,
                         testTag = "toggle_log_app_usage"
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Call recordings (both sides): Android 9+ blocks third-party apps from capturing the other caller's audio directly. Use your phone's built-in dialer recorder, then import files into the date folder from Logs.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }

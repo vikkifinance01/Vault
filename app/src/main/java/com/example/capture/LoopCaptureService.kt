@@ -44,6 +44,7 @@ import androidx.lifecycle.LifecycleRegistry
 import com.example.MainActivity
 import com.example.R
 import com.example.activity.ActivityClassifier
+import com.example.activity.LocationSnapshotCollector
 import com.example.data.db.MediaSegment
 import com.example.data.model.CaptureMode
 import com.example.data.model.EventType
@@ -363,6 +364,13 @@ class LoopCaptureService : Service(), LifecycleOwner {
             updateNotificationText()
             startPipelineAndSegment()
             startTelemetryTicker()
+            if (currentSettings.logLocationEnabled && LocationSnapshotCollector.hasLocationPermission(applicationContext)) {
+                serviceScope.launch {
+                    LocationSnapshotCollector.captureSnapshot(applicationContext, "Session start")?.let {
+                        container.repository.insertLocationLog(it)
+                    }
+                }
+            }
         }
     }
 
@@ -1173,6 +1181,11 @@ class LoopCaptureService : Service(), LifecycleOwner {
             )
             container.repository.updateSegment(updated)
             container.repository.enforceRollingBuffer(settings)
+            if (settings.logLocationEnabled && LocationSnapshotCollector.hasLocationPermission(applicationContext)) {
+                LocationSnapshotCollector.captureSnapshot(applicationContext, "Segment saved")?.let {
+                    container.repository.insertLocationLog(it)
+                }
+            }
             if (settings.autoExportDailyCsv) {
                 val dateKey = ActivityClassifier.dateKeyOf(existing.startTimeMs)
                 container.csvExporter.exportDate(dateKey)
@@ -1608,6 +1621,9 @@ class LoopCaptureService : Service(), LifecycleOwner {
             }
             if (hasMic) {
                 type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            if (LocationSnapshotCollector.hasLocationPermission(this)) {
+                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
             }
             if (type == 0) type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             startForeground(NOTIFICATION_ID, notification, type)

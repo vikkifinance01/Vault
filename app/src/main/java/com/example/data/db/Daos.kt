@@ -174,3 +174,51 @@ interface DailyCsvDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(record: DailyCsvRecord)
 }
+
+@Dao
+interface LocationLogDao {
+    @Query("SELECT * FROM location_logs WHERE dateKey = :dateKey ORDER BY timestampMs DESC")
+    fun observeByDate(dateKey: String): Flow<List<LocationLogEntry>>
+
+    @Query("SELECT * FROM location_logs WHERE dateKey = :dateKey ORDER BY timestampMs ASC")
+    suspend fun getByDateAsc(dateKey: String): List<LocationLogEntry>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entry: LocationLogEntry): Long
+
+    @Query("DELETE FROM location_logs WHERE id = :id")
+    suspend fun deleteById(id: Long)
+}
+
+@Dao
+interface CallRecordingDao {
+    @Query("SELECT * FROM call_recordings WHERE dateKey = :dateKey ORDER BY startTimeMs DESC")
+    fun observeByDate(dateKey: String): Flow<List<CallRecordingEntry>>
+
+    @Query("SELECT * FROM call_recordings WHERE dateKey = :dateKey ORDER BY startTimeMs ASC")
+    suspend fun getByDateAsc(dateKey: String): List<CallRecordingEntry>
+
+    @Query("SELECT * FROM call_recordings WHERE localDeletedAfterSync = 0 AND uploadStatus IN ('QUEUED', 'FAILED', 'LOCAL_ONLY') ORDER BY startTimeMs ASC")
+    suspend fun getPendingUploads(): List<CallRecordingEntry>
+
+    @Query("SELECT COUNT(*) FROM call_recordings WHERE dateKey = :dateKey AND localDeletedAfterSync = 0 AND uploadStatus != 'SYNCED'")
+    suspend fun countPendingForDate(dateKey: String): Int
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIgnore(entry: CallRecordingEntry): Long
+
+    @Update
+    suspend fun update(entry: CallRecordingEntry)
+
+    @Query("UPDATE call_recordings SET uploadStatus = 'SYNCED', driveFileId = :driveFileId, lastError = NULL WHERE id = :id")
+    suspend fun markSynced(id: Long, driveFileId: String)
+
+    @Query("UPDATE call_recordings SET uploadStatus = :status, lastError = :error WHERE id = :id")
+    suspend fun updateUploadState(id: Long, status: String, error: String?)
+
+    @Query("UPDATE call_recordings SET localDeletedAfterSync = 1, byteSize = 0 WHERE id = :id")
+    suspend fun markLocalDeletedAfterSync(id: Long)
+
+    @Query("DELETE FROM call_recordings WHERE id = :id")
+    suspend fun deleteById(id: Long)
+}

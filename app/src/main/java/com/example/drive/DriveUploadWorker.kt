@@ -33,15 +33,16 @@ class DriveUploadWorker(
 
         val todayKey = ActivityClassifier.dateKeyOf(System.currentTimeMillis())
 
-        // Refresh today's CSV before checking pending uploads so latest logs are queued.
+        // Refresh today's Excel workbook before checking pending uploads so latest logs are queued.
         if (settings.autoExportDailyCsv) {
             container.csvExporter.exportDate(todayKey)
         }
 
         val pendingSegments = container.repository.getPendingUploads()
+        val pendingCallRecordings = container.repository.getPendingCallRecordings()
         val pendingCsvs = container.repository.getPendingCsvUploads()
 
-        if (pendingSegments.isEmpty() && pendingCsvs.isEmpty()) {
+        if (pendingSegments.isEmpty() && pendingCallRecordings.isEmpty() && pendingCsvs.isEmpty()) {
             return Result.success()
         }
 
@@ -143,13 +144,13 @@ class DriveUploadWorker(
             val uploadRes = if (!freshRecord.driveCsvFileId.isNullOrBlank()) {
                 val bytes = LoopVaultStorage.readBytes(applicationContext, freshRecord.localPath)
                 if (bytes == null || bytes.isEmpty()) {
-                    kotlin.Result.failure(IllegalStateException("Local CSV file unavailable."))
+                    kotlin.Result.failure(IllegalStateException("Local Excel workbook unavailable."))
                 } else {
                     container.driveClient.updateBytesMedia(
                         accessToken = accessToken,
                         fileId = freshRecord.driveCsvFileId,
                         bytes = bytes,
-                        mimeType = "text/csv"
+                        mimeType = LoopVaultStorage.XLSX_MIME_TYPE
                     )
                 }
             } else {
@@ -158,8 +159,8 @@ class DriveUploadWorker(
                     folderId = targetFolderId,
                     displayName = LoopVaultStorage.displayName(applicationContext, freshRecord.localPath),
                     contentLength = size,
-                    mimeType = "text/csv",
-                    description = "LoopVault structured activity CSV for ${freshRecord.dateKey} (${freshRecord.rowCount} rows)",
+                    mimeType = LoopVaultStorage.XLSX_MIME_TYPE,
+                    description = "LoopVault daily Excel workbook for ${freshRecord.dateKey} (${freshRecord.rowCount} rows)",
                     openStream = { LoopVaultStorage.openInputStream(applicationContext, freshRecord.localPath) },
                     onProgress = {}
                 )
@@ -266,7 +267,52 @@ class DriveUploadWorker(
             }
         }
 
-        // 3. Refresh CSV for any day that received new Drive links so links appear inside the uploaded CSV.
+        // 2b. Upload call recording files inside dated YYYY-MM-DD/call_recordings/ folders.
+        for (callRec in pendingCallRecordings) {
+            val size = LoopVaultStorage.byteSize(applicationContext, callRec.filePath)
+            if (size <= 0L) {
+                container.repository.updateCallRecordingUploadState(callRec.id, UploadStatus.FAILED, "Local file missing or empty.")
+                continue
+            }
+            val dateFolderId = resolveTargetFolderId(callRec.dateKey).getOrElse { err ->
+                hadTransientFailure = true
+                container.repository.updateCallRecordingUploadState(callRec.id, UploadStatus.FAILED, err.localizedMessage ?: "Daily Drive folder unavailable.")
+                continue
+            }
+            val callFolderId = container.driveClient.findOrCreateFolder(
+                accessToken = accessToken,
+                folderName = LoopVaultStorage.CALL_RECORDINGS_SUBFOLDER,
+                parentFolderId = dateFolderId
+            ).getOrElse { err ->
+                hadTransientFailure = true
+                container.repository.updateCallRecordingUploadState(callRec.id, UploadStatus.FAILED, err.localizedMessage ?: "Call recordings folder unavailable.")
+                continue
+            }
+            val fileName = LoopVaultStorage.displayName(applicationContext, callRec.filePath)
+            val mime = if (fileName.endsWith(".mp3", true)) "audio/mpeg" else if (fileName.endsWith(".amr", true)) "audio/amr" else "audio/mp4"
+            val uploadRes = container.driveClient.uploadStreamMultipart(
+                accessToken = accessToken,
+                folderId = callFolderId,
+                displayName = fileName,
+                contentLength = size,
+                mimeType = mime,
+                description = "Call recording (${callRec.contactName.ifBlank { callRec.phoneNumber.ifBlank { callRec.dateKey } }})",
+                openStream = { LoopVaultStorage.openInputStream(applicationContext, callRec.filePath) },
+                onProgress = {}
+            )
+            uploadRes.onSuccess { driveFileId ->
+                container.repository.markCallRecordingSynced(callRec.id, driveFileId)
+                touchedDates.add(callRec.dateKey)
+                if (settings.autoPruneAfterUpload) {
+                    container.repository.pruneCallRecordingAfterSync(callRec)
+                }
+            }.onFailure { err ->
+                hadTransientFailure = true
+                container.repository.updateCallRecordingUploadState(callRec.id, UploadStatus.FAILED, err.localizedMessage ?: "Upload failed.")
+            }
+        }
+
+        // 3. Refresh Excel workbook for any day that received new Drive links.
         if (settings.autoExportDailyCsv && touchedDates.isNotEmpty()) {
             for (dateKey in touchedDates) {
                 val updatedCsv = container.csvExporter.exportDate(dateKey)
@@ -277,13 +323,13 @@ class DriveUploadWorker(
                 val refreshRes = if (!existingCsvDriveId.isNullOrBlank()) {
                     val bytes = LoopVaultStorage.readBytes(applicationContext, updatedCsv.localPath)
                     if (bytes == null || bytes.isEmpty()) {
-                        kotlin.Result.failure(IllegalStateException("Local CSV file unavailable."))
+                        kotlin.Result.failure(IllegalStateException("Local Excel workbook unavailable."))
                     } else {
                         container.driveClient.updateBytesMedia(
                             accessToken = accessToken,
                             fileId = existingCsvDriveId,
                             bytes = bytes,
-                            mimeType = "text/csv"
+                            mimeType = LoopVaultStorage.XLSX_MIME_TYPE
                         )
                     }
                 } else {
@@ -292,8 +338,8 @@ class DriveUploadWorker(
                         folderId = folderId,
                         displayName = LoopVaultStorage.displayName(applicationContext, updatedCsv.localPath),
                         contentLength = size,
-                        mimeType = "text/csv",
-                        description = "LoopVault structured CSV for $dateKey (${updatedCsv.rowCount} rows)",
+                        mimeType = LoopVaultStorage.XLSX_MIME_TYPE,
+                        description = "LoopVault daily Excel workbook for $dateKey (${updatedCsv.rowCount} rows)",
                         openStream = { LoopVaultStorage.openInputStream(applicationContext, updatedCsv.localPath) },
                         onProgress = {}
                     )
@@ -313,12 +359,13 @@ class DriveUploadWorker(
             }
         }
 
-        // 4. Delete completed past-day local CSV files after verified Drive sync when auto-delete is ON.
+        // 4. Delete completed past-day local Excel files after verified Drive sync when auto-delete is ON.
         if (settings.autoPruneAfterUpload && syncedCsvDates.isNotEmpty()) {
             for (dateKey in syncedCsvDates) {
                 if (dateKey >= todayKey) continue
                 val (dayStart, dayEnd) = dayBoundsMillis(dateKey)
-                val remaining = container.repository.countPendingSegmentsBetween(dayStart, dayEnd)
+                val remaining = container.repository.countPendingSegmentsBetween(dayStart, dayEnd) +
+                    container.repository.countPendingCallRecordingsForDate(dateKey)
                 if (remaining == 0) {
                     val rec = container.repository.getDailyCsvRecord(dateKey) ?: continue
                     if (rec.uploadStatus == UploadStatus.SYNCED.name && !rec.driveCsvFileId.isNullOrBlank()) {

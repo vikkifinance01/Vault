@@ -118,3 +118,53 @@ data class DailyCsvRecord(
     val lastUploadedMs: Long? = null,
     val lastError: String? = null
 )
+
+@Entity(
+    tableName = "location_logs",
+    indices = [
+        Index(value = ["dateKey"]),
+        Index(value = ["timestampMs"])
+    ]
+)
+data class LocationLogEntry(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val timestampMs: Long,
+    val dateKey: String,
+    val source: String,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val accuracyMeters: Float? = null,
+    val providerInfo: String = "",
+    val cellTowerSummary: String = "",
+    val wifiSummary: String = "",
+    val address: String = "",
+    val mapsUrl: String = "",
+    val detail: String = ""
+)
+
+@Entity(
+    tableName = "call_recordings",
+    indices = [
+        Index(value = ["dateKey"]),
+        Index(value = ["startTimeMs"]),
+        Index(value = ["uniqueKey"], unique = true)
+    ]
+)
+data class CallRecordingEntry(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val uniqueKey: String,
+    val dateKey: String,
+    val startTimeMs: Long,
+    val endTimeMs: Long? = null,
+    val durationMs: Long = 0L,
+    val contactName: String = "",
+    val phoneNumber: String = "",
+    val captureSource: String = "DIALER_IMPORT",
+    val filePath: String,
+    val byteSize: Long = 0L,
+    val driveFileId: String? = null,
+    val uploadStatus: String = "LOCAL_ONLY",
+    val lastError: String? = null,
+    val localDeletedAfterSync: Boolean = false,
+    val note: String = ""
+)

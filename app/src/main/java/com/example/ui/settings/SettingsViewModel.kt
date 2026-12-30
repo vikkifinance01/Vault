@@ -253,6 +253,10 @@ class SettingsViewModel(
         viewModelScope.launch { container.settingsRepository.updateLogAppUsageEnabled(enabled) }
     }
 
+    fun setLogLocationEnabled(enabled: Boolean) {
+        viewModelScope.launch { container.settingsRepository.updateLogLocationEnabled(enabled) }
+    }
+
     fun setKeepAllRecordings(enabled: Boolean) {
         viewModelScope.launch { container.settingsRepository.updateKeepAllRecordings(enabled) }
     }

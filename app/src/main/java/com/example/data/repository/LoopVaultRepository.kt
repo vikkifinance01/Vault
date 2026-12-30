@@ -6,10 +6,14 @@ import com.example.data.db.ActivityLogDao
 import com.example.data.db.ActivityLogEntry
 import com.example.data.db.AiInsightDao
 import com.example.data.db.AiInsightMessage
+import com.example.data.db.CallRecordingDao
+import com.example.data.db.CallRecordingEntry
 import com.example.data.db.DailyCsvDao
 import com.example.data.db.DailyCsvRecord
 import com.example.data.db.EventLogDao
 import com.example.data.db.EventLogEntry
+import com.example.data.db.LocationLogDao
+import com.example.data.db.LocationLogEntry
 import com.example.data.db.MediaSegment
 import com.example.data.db.MediaSegmentDao
 import com.example.data.db.RecordingSession
@@ -32,7 +36,9 @@ class LoopVaultRepository(
     private val eventLogDao: EventLogDao,
     private val aiInsightDao: AiInsightDao,
     private val activityLogDao: ActivityLogDao,
-    private val dailyCsvDao: DailyCsvDao
+    private val dailyCsvDao: DailyCsvDao,
+    private val locationLogDao: LocationLogDao,
+    private val callRecordingDao: CallRecordingDao
 ) {
     val sessionsFlow: Flow<List<RecordingSession>> = sessionDao.observeRecentSessions()
     val segmentsFlow: Flow<List<MediaSegment>> = segmentDao.observeAllSegments()
@@ -253,6 +259,50 @@ class LoopVaultRepository(
 
     suspend fun markActivityDateSynced(dateKey: String, status: UploadStatus) =
         activityLogDao.updateSyncStatusForDate(dateKey, status.name)
+
+    fun observeLocationsByDate(dateKey: String): Flow<List<LocationLogEntry>> =
+        locationLogDao.observeByDate(dateKey)
+
+    suspend fun insertLocationLog(entry: LocationLogEntry): Long =
+        locationLogDao.insert(entry)
+
+    suspend fun deleteLocationLog(id: Long) =
+        locationLogDao.deleteById(id)
+
+    fun observeCallRecordingsByDate(dateKey: String): Flow<List<CallRecordingEntry>> =
+        callRecordingDao.observeByDate(dateKey)
+
+    suspend fun insertCallRecording(entry: CallRecordingEntry): Long =
+        callRecordingDao.insertIgnore(entry)
+
+    suspend fun updateCallRecording(entry: CallRecordingEntry) =
+        callRecordingDao.update(entry)
+
+    suspend fun getPendingCallRecordings(): List<CallRecordingEntry> =
+        callRecordingDao.getPendingUploads()
+
+    suspend fun countPendingCallRecordingsForDate(dateKey: String): Int =
+        callRecordingDao.countPendingForDate(dateKey)
+
+    suspend fun markCallRecordingSynced(id: Long, driveFileId: String) =
+        callRecordingDao.markSynced(id, driveFileId)
+
+    suspend fun updateCallRecordingUploadState(id: Long, status: UploadStatus, error: String?) =
+        callRecordingDao.updateUploadState(id, status.name, error)
+
+    suspend fun pruneCallRecordingAfterSync(rec: CallRecordingEntry) {
+        withContext(Dispatchers.IO) {
+            LoopVaultStorage.delete(context, rec.filePath)
+            callRecordingDao.markLocalDeletedAfterSync(rec.id)
+        }
+    }
+
+    suspend fun deleteCallRecording(rec: CallRecordingEntry) {
+        withContext(Dispatchers.IO) {
+            LoopVaultStorage.delete(context, rec.filePath)
+            callRecordingDao.deleteById(rec.id)
+        }
+    }
 
     suspend fun getLogBundle(scope: LogScope): Triple<List<RecordingSession>, List<MediaSegment>, List<EventLogEntry>> {
         val sinceMs = scope.durationMs?.let { System.currentTimeMillis() - it }
