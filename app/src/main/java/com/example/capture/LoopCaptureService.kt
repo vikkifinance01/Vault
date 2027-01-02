@@ -15,6 +15,7 @@ import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.AudioRecordingConfiguration
+import android.media.CamcorderProfile
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
@@ -23,8 +24,13 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ConcurrentCamera
+import androidx.camera.core.DynamicRange
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -44,6 +50,7 @@ import androidx.lifecycle.LifecycleRegistry
 import com.example.MainActivity
 import com.example.R
 import com.example.activity.ActivityClassifier
+import com.example.activity.LocationLogScheduler
 import com.example.activity.LocationSnapshotCollector
 import com.example.data.db.MediaSegment
 import com.example.data.model.CaptureMode
@@ -78,6 +85,9 @@ class LoopCaptureService : Service(), LifecycleOwner {
     private val lifecycleRegistry = LifecycleRegistry(this)
     override val lifecycle: Lifecycle get() = lifecycleRegistry
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    // Separate scope so closing the service never aborts an active final front-video audio merge.
+    private val mergeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlightMerges = java.util.Collections.synchronizedList(mutableListOf<CompletableDeferred<Unit>>())
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -129,6 +139,7 @@ class LoopCaptureService : Service(), LifecycleOwner {
 
     private var timerJob: Job? = null
     private var audioMeterJob: Job? = null
+    private var locationLogJob: Job? = null
 
     private var shouldContinueLoop = false
     private var activeSessionId: Long? = null
@@ -151,7 +162,6 @@ class LoopCaptureService : Service(), LifecycleOwner {
     private var segmentPeakDb = 0.0
     private var segmentDbSum = 0.0
     private var segmentDbSamples = 0L
-    private var lastSpikeLogMs = 0L
     private var currentSettings = RecorderSettings()
     private var audioManager: AudioManager? = null
     private var audioDeviceCallback: AudioDeviceCallback? = null
@@ -364,10 +374,14 @@ class LoopCaptureService : Service(), LifecycleOwner {
             updateNotificationText()
             startPipelineAndSegment()
             startTelemetryTicker()
+            startLocationTicker()
             if (currentSettings.logLocationEnabled && LocationSnapshotCollector.hasLocationPermission(applicationContext)) {
                 serviceScope.launch {
                     LocationSnapshotCollector.captureSnapshot(applicationContext, "Session start")?.let {
                         container.repository.insertLocationLog(it)
+                        if (currentSettings.autoExportDailyCsv) {
+                            container.csvExporter.exportDate(it.dateKey)
+                        }
                     }
                 }
             }
@@ -571,10 +585,6 @@ class LoopCaptureService : Service(), LifecycleOwner {
                     VideoQualityPreset.STANDARD -> Quality.HD
                     VideoQualityPreset.HIGH -> Quality.FHD
                 }
-                val qualitySelector = QualitySelector.from(
-                    quality,
-                    FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
-                )
 
                 if (effectiveMode == CaptureMode.DUAL_VIDEO) {
                     val concurrentInfos = provider.availableConcurrentCameraInfos
@@ -583,66 +593,73 @@ class LoopCaptureService : Service(), LifecycleOwner {
                             list.any { it.lensFacing == CameraSelector.LENS_FACING_FRONT }
                     }
                     if (pair != null) {
-                        val backSelector = pair.first {
-                            it.lensFacing == CameraSelector.LENS_FACING_BACK
-                        }.cameraSelector
-                        val frontSelector = pair.first {
-                            it.lensFacing == CameraSelector.LENS_FACING_FRONT
-                        }.cameraSelector
+                        val backInfo = pair.first { it.lensFacing == CameraSelector.LENS_FACING_BACK }
+                        val frontInfo = pair.first { it.lensFacing == CameraSelector.LENS_FACING_FRONT }
+                        val backSelector = backInfo.cameraSelector
+                        val frontSelector = frontInfo.cameraSelector
 
-                        // Bind pure VideoCapture-only streams (NO Preview use cases) in dual mode so
-                        // closing/backgrounding the app never detaches a Preview surface or freezes the
-                        // front camera, and ISP load stays at 2 streams instead of 4.
-                        val useLowDual = forceDualLowQuality || currentSettings.videoQuality == VideoQualityPreset.LOW
-                        val qualityPairs = if (useLowDual) {
-                            listOf(Quality.SD to Quality.SD)
-                        } else {
-                            listOf(Quality.HD to Quality.SD, Quality.SD to Quality.SD)
-                        }
+                        val backSupported = getSupportedVideoQualities(backInfo)
+                        val frontSupported = getSupportedVideoQualities(frontInfo)
 
                         var boundBackVideo: VideoCapture<Recorder>? = null
                         var boundFrontVideo: VideoCapture<Recorder>? = null
-                        for ((backQ, frontQ) in qualityPairs) {
-                            try {
-                                val dualBackRecorder = Recorder.Builder()
-                                    .setQualitySelector(
-                                        QualitySelector.from(
-                                            backQ,
-                                            FallbackStrategy.lowerQualityOrHigherThan(Quality.LOWEST)
-                                        )
-                                    )
-                                    .build()
-                                val dualBackVideo = VideoCapture.withOutput(dualBackRecorder)
 
-                                val sRecorder = Recorder.Builder()
-                                    .setQualitySelector(
-                                        QualitySelector.from(
-                                            frontQ,
-                                            FallbackStrategy.lowerQualityOrHigherThan(Quality.LOWEST)
-                                        )
-                                    )
-                                    .build()
-                                val sVideo = VideoCapture.withOutput(sRecorder)
-
-                                val backGroup = UseCaseGroup.Builder()
-                                    .addUseCase(dualBackVideo)
-                                    .build()
-                                val frontGroup = UseCaseGroup.Builder()
-                                    .addUseCase(sVideo)
-                                    .build()
-                                provider.bindToLifecycle(
-                                    listOf(
-                                        ConcurrentCamera.SingleCameraConfig(backSelector, backGroup, this),
-                                        ConcurrentCamera.SingleCameraConfig(frontSelector, frontGroup, this)
-                                    )
-                                )
-                                boundBackVideo = dualBackVideo
-                                boundFrontVideo = sVideo
-                                break
-                            } catch (e: Exception) {
-                                Log.w(TAG, "Dual headless bind failed for ($backQ/$frontQ)", e)
-                                provider.unbindAll()
+                        if (backSupported.isNotEmpty() && frontSupported.isNotEmpty()) {
+                            // Bind pure VideoCapture-only streams (NO Preview use cases) in dual mode so
+                            // closing/backgrounding the app never detaches a Preview surface or freezes the
+                            // front camera, and ISP load stays at 2 streams instead of 4.
+                            val useLowDual = forceDualLowQuality || currentSettings.videoQuality == VideoQualityPreset.LOW
+                            val desiredPairs = if (useLowDual) {
+                                listOf(Quality.SD to Quality.SD)
+                            } else {
+                                listOf(Quality.HD to Quality.SD, Quality.SD to Quality.SD)
                             }
+                            val resolvedPairs = desiredPairs
+                                .map { (bPref, fPref) ->
+                                    pickClosestSupportedQuality(backSupported, bPref) to
+                                        pickClosestSupportedQuality(frontSupported, fPref)
+                                }
+                                .distinct()
+
+                            for ((backQ, frontQ) in resolvedPairs) {
+                                try {
+                                    val dualBackRecorder = Recorder.Builder()
+                                        .setQualitySelector(buildSupportedQualitySelector(backSupported, backQ))
+                                        .setTargetVideoEncodingBitRate(targetVideoBitrateBps(backQ))
+                                        .build()
+                                    val dualBackVideo = VideoCapture.withOutput(dualBackRecorder)
+
+                                    val sRecorder = Recorder.Builder()
+                                        .setQualitySelector(buildSupportedQualitySelector(frontSupported, frontQ))
+                                        .setTargetVideoEncodingBitRate(targetVideoBitrateBps(frontQ))
+                                        .build()
+                                    val sVideo = VideoCapture.withOutput(sRecorder)
+
+                                    val backGroup = UseCaseGroup.Builder()
+                                        .addUseCase(dualBackVideo)
+                                        .build()
+                                    val frontGroup = UseCaseGroup.Builder()
+                                        .addUseCase(sVideo)
+                                        .build()
+                                    provider.bindToLifecycle(
+                                        listOf(
+                                            ConcurrentCamera.SingleCameraConfig(backSelector, backGroup, this),
+                                            ConcurrentCamera.SingleCameraConfig(frontSelector, frontGroup, this)
+                                        )
+                                    )
+                                    boundBackVideo = dualBackVideo
+                                    boundFrontVideo = sVideo
+                                    break
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "Dual headless bind failed for ($backQ/$frontQ)", e)
+                                    provider.unbindAll()
+                                }
+                            }
+                        } else {
+                            Log.w(
+                                TAG,
+                                "Skipping dual video bind: no supported EncoderProfiles (back=${backSupported.size}, front=${frontSupported.size})."
+                            )
                         }
 
                         if (boundBackVideo != null && boundFrontVideo != null) {
@@ -654,11 +671,15 @@ class LoopCaptureService : Service(), LifecycleOwner {
                             return@addListener
                         }
 
-                        // Both concurrent bind attempts failed — fall back cleanly to rear camera.
+                        // Dual bind unavailable or failed — fall back cleanly to rear camera.
                         effectiveMode = CaptureMode.REAR_VIDEO
                         effectiveLensLabel = "Rear Camera"
                         isFallbackActive = true
-                        fallbackReason = "Dual concurrent recording exceeded camera ISP capacity; fell back to Rear Camera."
+                        fallbackReason = if (backSupported.isEmpty() || frontSupported.isEmpty()) {
+                            "Device camera did not report supported video EncoderProfiles for dual capture; trying single camera."
+                        } else {
+                            "Dual concurrent recording exceeded camera ISP capacity; fell back to Rear Camera."
+                        }
                         LoopCaptureState.update {
                             it.copy(
                                 activeMode = effectiveMode,
@@ -678,19 +699,31 @@ class LoopCaptureService : Service(), LifecycleOwner {
                     }
                 }
 
-                val pPreview = Preview.Builder().build()
-                primaryPreview = pPreview
-                val pRecorder = Recorder.Builder()
-                    .setQualitySelector(qualitySelector)
-                    .build()
-                val pVideo = VideoCapture.withOutput(pRecorder)
-                videoCapture = pVideo
-
                 val selector = if (effectiveMode == CaptureMode.FRONT_VIDEO) {
                     CameraSelector.DEFAULT_FRONT_CAMERA
                 } else {
                     CameraSelector.DEFAULT_BACK_CAMERA
                 }
+                val targetInfo = try {
+                    selector.filter(provider.availableCameraInfos).firstOrNull()
+                } catch (_: Exception) {
+                    null
+                }
+                val supportedQualities = targetInfo?.let { getSupportedVideoQualities(it) }.orEmpty()
+                if (supportedQualities.isEmpty()) {
+                    throw IllegalStateException("Camera does not report any supported video EncoderProfiles.")
+                }
+
+                val qualitySelector = buildSupportedQualitySelector(supportedQualities, quality)
+                val pPreview = Preview.Builder().build()
+                primaryPreview = pPreview
+                val pRecorder = Recorder.Builder()
+                    .setQualitySelector(qualitySelector)
+                    .setTargetVideoEncodingBitRate(targetVideoBitrateBps(quality))
+                    .build()
+                val pVideo = VideoCapture.withOutput(pRecorder)
+                videoCapture = pVideo
+
                 provider.bindToLifecycle(this, selector, pPreview, pVideo)
                 isPipelineBound = true
                 boundEffectiveMode = effectiveMode
@@ -738,6 +771,94 @@ class LoopCaptureService : Service(), LifecycleOwner {
         secondaryPreview?.setSurfaceProvider(LoopCaptureState.getSecondaryPreviewProvider())
     }
 
+    /**
+     * Checks CamcorderProfile / EncoderProfiles directly before invoking CameraX's
+     * Recorder.getVideoCapabilities(), avoiding repeated "No supported EncoderProfiles" errors
+     * on virtual cameras or hardware that exposes no video profiles for a lens.
+     */
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun hasAnyEncoderProfile(cameraInfo: CameraInfo): Boolean {
+        val cameraId = try {
+            Camera2CameraInfo.from(cameraInfo).cameraId
+        } catch (_: Exception) {
+            return false
+        }
+        val standardQualities = intArrayOf(
+            CamcorderProfile.QUALITY_HIGH,
+            CamcorderProfile.QUALITY_LOW,
+            CamcorderProfile.QUALITY_2160P,
+            CamcorderProfile.QUALITY_1080P,
+            CamcorderProfile.QUALITY_720P,
+            CamcorderProfile.QUALITY_480P,
+            CamcorderProfile.QUALITY_CIF,
+            CamcorderProfile.QUALITY_QVGA,
+            CamcorderProfile.QUALITY_QCIF
+        )
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                standardQualities.any { q ->
+                    try {
+                        CamcorderProfile.getAll(cameraId, q)?.videoProfiles?.isNotEmpty() == true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+            } else {
+                val idInt = cameraId.toIntOrNull() ?: return false
+                standardQualities.any { q ->
+                    try {
+                        CamcorderProfile.hasProfile(idInt, q)
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun getSupportedVideoQualities(cameraInfo: CameraInfo): List<Quality> {
+        if (!hasAnyEncoderProfile(cameraInfo)) return emptyList()
+        return try {
+            Recorder.getVideoCapabilities(cameraInfo)
+                .getSupportedQualities(DynamicRange.SDR)
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to query supported video qualities", e)
+            emptyList()
+        }
+    }
+
+    private fun pickClosestSupportedQuality(supported: List<Quality>, preferred: Quality): Quality {
+        if (preferred in supported) return preferred
+        val rankOrder = listOf(Quality.UHD, Quality.FHD, Quality.HD, Quality.SD, Quality.LOWEST)
+        val prefIdx = rankOrder.indexOf(preferred).takeIf { it >= 0 } ?: rankOrder.indexOf(Quality.HD)
+        // Prefer the highest supported quality at or below preferred, otherwise closest higher.
+        for (i in prefIdx until rankOrder.size) {
+            if (rankOrder[i] in supported) return rankOrder[i]
+        }
+        for (i in (prefIdx - 1) downTo 0) {
+            if (rankOrder[i] in supported) return rankOrder[i]
+        }
+        return supported.first()
+    }
+
+    private fun buildSupportedQualitySelector(supported: List<Quality>, preferred: Quality): QualitySelector {
+        val chosen = pickClosestSupportedQuality(supported, preferred)
+        val ordered = listOf(chosen) + supported.filter { it != chosen }
+        return QualitySelector.fromOrderedList(
+            ordered,
+            FallbackStrategy.lowerQualityOrHigherThan(chosen)
+        )
+    }
+
+    private fun targetVideoBitrateBps(quality: Quality): Int = when (quality) {
+        Quality.SD -> 450_000
+        Quality.HD -> 900_000
+        Quality.FHD -> 1_800_000
+        else -> 2_400_000
+    }
+
     @SuppressLint("MissingPermission")
     private fun startVideoSegment(
         capture: VideoCapture<Recorder>,
@@ -758,7 +879,7 @@ class LoopCaptureService : Service(), LifecycleOwner {
             LoopVaultStorage.delete(this, target.location)
             Log.e(TAG, "Unable to open writable file descriptor for ${target.displayName}")
             if (isPrimary) {
-                LoopCaptureState.update { it.copy(statusError = "Unable to create recording file in ${LoopVaultStorage.PUBLIC_ROOT_LABEL}.") }
+                LoopCaptureState.update { it.copy(statusError = "Unable to create recording file in ${LoopVaultStorage.rootFolderLabel(this)}.") }
                 stopCaptureLoop()
             } else if (dualPair != null) {
                 if (!dualPair.secondarySegIdDeferred.isCompleted) {
@@ -931,12 +1052,27 @@ class LoopCaptureService : Service(), LifecycleOwner {
         if (dualPair.primaryDone && dualPair.secondaryDone && !dualPair.mergeHandled) {
             dualPair.mergeHandled = true
             if (activeDualPair === dualPair) activeDualPair = null
-            mergeDualAudioIfAvailable(dualPair)
+            inFlightMerges.add(dualPair.mergeCompleted)
+            val mergeJob = mergeScope.launch {
+                try {
+                    mergeDualAudioIfAvailable(dualPair)
+                } finally {
+                    inFlightMerges.remove(dualPair.mergeCompleted)
+                }
+            }
             if (shouldContinueLoop && !pausedForCall) {
-                val shouldRebind = dualPair.primaryError || dualPair.secondaryError || pendingStallRebind
-                pendingStallRebind = false
-                if (shouldRebind) delay(800L)
-                startPipelineAndSegment(forceRebind = shouldRebind)
+                mergeJob.invokeOnCompletion {
+                    if (shouldContinueLoop && !pausedForCall) {
+                        serviceScope.launch {
+                            val shouldRebind = dualPair.primaryError || dualPair.secondaryError || pendingStallRebind
+                            pendingStallRebind = false
+                            if (shouldRebind) delay(800L)
+                            if (shouldContinueLoop && !pausedForCall) {
+                                startPipelineAndSegment(forceRebind = shouldRebind)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -947,48 +1083,171 @@ class LoopCaptureService : Service(), LifecycleOwner {
             val priTarget = pair.primaryTarget ?: return
             val secTarget = pair.secondaryTarget ?: return
             val secSegId = pair.secondarySegIdDeferred.await().takeIf { it > 0L } ?: return
+            val priSegId = pair.primarySegIdDeferred.await().takeIf { it > 0L }
 
             withContext(Dispatchers.IO) {
                 val priSize = LoopVaultStorage.byteSize(applicationContext, priTarget.location)
                 val secSize = LoopVaultStorage.byteSize(applicationContext, secTarget.location)
                 if (priSize <= 0L || secSize <= 0L) return@withContext
 
-                val mergedName = secTarget.displayName.replace("_front.mp4", "_front_audio.mp4")
-                    .let { if (it == secTarget.displayName) "merged_${secTarget.displayName}" else it }
-
-                val merged = AudioTrackMerger.mergeAudioIntoVideo(
+                val existingSec = container.repository.getSegmentById(secSegId) ?: return@withContext
+                val priReport = VideoIntegrityValidator.validateSingleFile(
                     context = applicationContext,
-                    videoSourceLocation = secTarget.location,
-                    audioSourceLocation = priTarget.location,
-                    outputDisplayName = mergedName
+                    location = priTarget.location,
+                    expectVideo = true,
+                    requestedDurationMs = existingSec.requestedDurationMs
+                )
+                val secReport = VideoIntegrityValidator.validateSingleFile(
+                    context = applicationContext,
+                    location = secTarget.location,
+                    expectVideo = true,
+                    requestedDurationMs = existingSec.requestedDurationMs
                 )
 
-                val existingSec = container.repository.getSegmentById(secSegId) ?: return@withContext
-                if (merged != null) {
-                    val mergedBytes = LoopVaultStorage.byteSize(applicationContext, merged.location)
-                    LoopVaultStorage.delete(applicationContext, secTarget.location)
+                // Case B: Detect pre-merge defects in the original camera recordings.
+                if (!secReport.isPlayableVideo) {
+                    val detail = "Case B (source truncated/corrupt before merge): ${secReport.diagnosisNote}"
                     container.repository.updateSegment(
                         existingSec.copy(
-                            filePath = merged.location,
-                            byteSize = mergedBytes,
-                            micLabel = "${pair.micLabel} (merged)"
+                            durationMs = secReport.actualVideoDurationMs,
+                            actualVideoDurationMs = secReport.actualVideoDurationMs,
+                            actualAudioDurationMs = secReport.actualAudioDurationMs,
+                            integrityStatus = "CORRUPT",
+                            integrityDetail = detail,
+                            micLabel = "Video incomplete (merge skipped)"
                         )
                     )
-                    val settings = container.settingsRepository.getCurrent()
-                    if (settings.autoExportDailyCsv) {
-                        container.csvExporter.exportDate(ActivityClassifier.dateKeyOf(existingSec.startTimeMs))
-                    }
-                } else {
+                    container.repository.logEvent(
+                        type = EventType.HARDWARE_FALLBACK,
+                        title = "Front source video invalid before merge",
+                        detail = detail,
+                        sessionId = pair.sessionId,
+                        segmentId = secSegId
+                    )
+                    return@withContext
+                }
+
+                if (!priReport.hasAudioTrack || priReport.audioDurationUs <= 0L) {
+                    val detail = "Primary rear clip (${priSegId ?: "?"}) has no valid audio track; original front video kept."
                     container.repository.updateSegment(
-                        existingSec.copy(micLabel = "Video only (audio merge skipped)")
+                        existingSec.copy(
+                            integrityStatus = "MERGE_FAILED",
+                            integrityDetail = detail,
+                            micLabel = "Video only (no rear audio)"
+                        )
                     )
                     container.repository.logEvent(
                         type = EventType.HARDWARE_FALLBACK,
                         title = "Front video audio merge skipped",
-                        detail = "Could not copy rear audio into ${secTarget.displayName}; original front video was kept.",
+                        detail = detail,
                         sessionId = pair.sessionId,
                         segmentId = secSegId
                     )
+                    return@withContext
+                }
+
+                val mergedName = secTarget.displayName.replace("_front.mp4", "_front_audio.mp4")
+                    .let { if (it == secTarget.displayName) "merged_${secTarget.displayName}" else it }
+
+                val segDateKey = ActivityClassifier.dateKeyOf(existingSec.startTimeMs)
+                var latestMergeSuccess: AudioTrackMerger.MergeResult.Success? = null
+                val outcome = AudioTrackMerger.executeSafeNonDestructiveReplacement(
+                    originalLocation = secTarget.location,
+                    mergeCandidate = {
+                        when (
+                            val res = AudioTrackMerger.mergeAudioIntoVideo(
+                                context = applicationContext,
+                                videoSourceLocation = secTarget.location,
+                                audioSourceLocation = priTarget.location,
+                                outputDisplayName = mergedName,
+                                dateKey = segDateKey
+                            )
+                        ) {
+                            is AudioTrackMerger.MergeResult.Success -> {
+                                latestMergeSuccess = res
+                                res.target.location to null
+                            }
+                            is AudioTrackMerger.MergeResult.Failure -> {
+                                null to res.reason
+                            }
+                        }
+                    },
+                    validateCandidate = { candidateLocation ->
+                        val (_, comparison) = VideoIntegrityValidator.validateMergedAgainstOriginal(
+                            context = applicationContext,
+                            originalReport = secReport,
+                            mergedLocation = candidateLocation
+                        )
+                        comparison
+                    },
+                    commitAndVerifyDb = { candidateLocation ->
+                        val success = latestMergeSuccess
+                            ?: return@executeSafeNonDestructiveReplacement false
+                        val candidateBytes = LoopVaultStorage.byteSize(applicationContext, candidateLocation)
+                        if (candidateBytes <= 0L) return@executeSafeNonDestructiveReplacement false
+                        val freshSec = container.repository.getSegmentById(secSegId)
+                            ?: return@executeSafeNonDestructiveReplacement false
+                        val updated = freshSec.copy(
+                            filePath = candidateLocation,
+                            byteSize = candidateBytes,
+                            durationMs = success.videoTiming.durationMs,
+                            actualVideoDurationMs = success.videoTiming.durationMs,
+                            actualAudioDurationMs = success.audioDurationUs / 1_000L,
+                            integrityStatus = "VERIFIED",
+                            integrityDetail = "Merged & verified (${success.videoTiming.sampleCount} frames, ${success.videoTiming.syncFrameCount} keyframes" +
+                                (if (success.videoTiming.hasOutOfOrderBFrames) ", B-frames preserved" else "") + ")",
+                            micLabel = "${pair.micLabel} (merged)"
+                        )
+                        container.repository.updateSegment(updated)
+                        val confirmed = container.repository.getSegmentById(secSegId)
+                        confirmed?.filePath == candidateLocation
+                    },
+                    isInActivePlayback = { location ->
+                        LoopCaptureState.isLocationInActivePlayback(location)
+                    },
+                    deleteFile = { location ->
+                        LoopVaultStorage.delete(applicationContext, location)
+                    },
+                    fileSize = { location ->
+                        LoopVaultStorage.byteSize(applicationContext, location)
+                    },
+                    defaultVideoTiming = secReport.videoTiming!!,
+                    defaultAudioDurationUs = priReport.audioDurationUs
+                )
+
+                when (outcome) {
+                    is AudioTrackMerger.SafeReplacementOutcome.Replaced -> {
+                        val settings = container.settingsRepository.getCurrent()
+                        if (settings.autoExportDailyCsv) {
+                            container.csvExporter.exportDate(segDateKey)
+                        }
+                        if (settings.driveAutoUpload && !settings.driveAccountEmail.isNullOrBlank()) {
+                            DriveSyncScheduler.enqueueImmediateOrConstrained(applicationContext, settings)
+                        }
+                    }
+                    is AudioTrackMerger.SafeReplacementOutcome.KeptOriginal -> {
+                        val diagnosisPrefix = when (outcome.diagnosis) {
+                            DualCaptureDiagnosis.REMUX_DEFECT -> "Case A (remux rejected): "
+                            DualCaptureDiagnosis.SOURCE_TRUNCATED -> "Case B (source truncated): "
+                            else -> ""
+                        }
+                        val fullReason = "$diagnosisPrefix${outcome.reason}"
+                        val freshSec = container.repository.getSegmentById(secSegId) ?: existingSec
+                        container.repository.updateSegment(
+                            freshSec.copy(
+                                integrityStatus = "MERGE_FAILED",
+                                integrityDetail = fullReason,
+                                micLabel = "Video only (merge failed)"
+                            )
+                        )
+                        container.repository.logEvent(
+                            type = EventType.HARDWARE_FALLBACK,
+                            title = "Front video kept — merge rejected",
+                            detail = fullReason,
+                            sessionId = pair.sessionId,
+                            segmentId = secSegId
+                        )
+                    }
                 }
             }
         } finally {
@@ -1024,7 +1283,7 @@ class LoopCaptureService : Service(), LifecycleOwner {
         } else null
         if (target.uri != null && pfd == null) {
             LoopVaultStorage.delete(this, target.location)
-            LoopCaptureState.update { it.copy(statusError = "Unable to create audio file in ${LoopVaultStorage.PUBLIC_ROOT_LABEL}.") }
+            LoopCaptureState.update { it.copy(statusError = "Unable to create audio file in ${LoopVaultStorage.rootFolderLabel(this)}.") }
             stopCaptureLoop()
             return
         }
@@ -1041,8 +1300,8 @@ class LoopCaptureService : Service(), LifecycleOwner {
                 setAudioSource(MediaRecorder.AudioSource.MIC)
                 setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
                 setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                setAudioSamplingRate(44100)
-                setAudioEncodingBitRate(128000)
+                setAudioSamplingRate(24000)
+                setAudioEncodingBitRate(48000)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     // Allow foreground apps / Assistant (Gemini, ChatGPT) to claim mic focus cleanly.
                     setPrivacySensitive(false)
@@ -1162,7 +1421,31 @@ class LoopCaptureService : Service(), LifecycleOwner {
             val now = System.currentTimeMillis()
             val location = target?.location ?: existing.filePath
             val bytes = LoopVaultStorage.byteSize(applicationContext, location)
-            val duration = max(0L, now - existing.startTimeMs)
+            val requestedDurationMs = max(0L, now - existing.startTimeMs)
+            val isVideo = existing.mimeType.startsWith("video")
+            val validation = VideoIntegrityValidator.validateSingleFile(
+                context = applicationContext,
+                location = location,
+                expectVideo = isVideo,
+                requestedDurationMs = requestedDurationMs
+            )
+            // Store actual media-track duration instead of wall-clock elapsed time.
+            val actualDurationMs = if (isVideo) {
+                validation.actualVideoDurationMs
+            } else {
+                validation.actualAudioDurationMs
+            }
+            val integrityStatus = when {
+                errorMsg != null && validation.status == VideoHealthStatus.HEALTHY -> "INCOMPLETE"
+                validation.status == VideoHealthStatus.HEALTHY -> "VERIFIED"
+                validation.status == VideoHealthStatus.INCOMPLETE -> "INCOMPLETE"
+                else -> "CORRUPT"
+            }
+            val integrityDetail = when {
+                errorMsg != null && validation.diagnosisNote.isNotBlank() ->
+                    "$errorMsg | ${validation.diagnosisNote}"
+                else -> validation.diagnosisNote
+            }
             val settings = container.settingsRepository.getCurrent()
 
             val shouldQueueDrive = settings.driveAutoUpload &&
@@ -1171,7 +1454,12 @@ class LoopCaptureService : Service(), LifecycleOwner {
 
             val updated = existing.copy(
                 endTimeMs = now,
-                durationMs = duration,
+                durationMs = actualDurationMs,
+                requestedDurationMs = requestedDurationMs,
+                actualVideoDurationMs = validation.actualVideoDurationMs,
+                actualAudioDurationMs = validation.actualAudioDurationMs,
+                integrityStatus = integrityStatus,
+                integrityDetail = integrityDetail,
                 byteSize = bytes,
                 peakDb = peakDb,
                 avgDb = avgDb,
@@ -1180,18 +1468,23 @@ class LoopCaptureService : Service(), LifecycleOwner {
                 lastError = errorMsg
             )
             container.repository.updateSegment(updated)
-            container.repository.enforceRollingBuffer(settings)
-            if (settings.logLocationEnabled && LocationSnapshotCollector.hasLocationPermission(applicationContext)) {
-                LocationSnapshotCollector.captureSnapshot(applicationContext, "Segment saved")?.let {
-                    container.repository.insertLocationLog(it)
-                }
+            if (isVideo && (validation.status == VideoHealthStatus.INCOMPLETE || validation.status == VideoHealthStatus.CORRUPT)) {
+                container.repository.logEvent(
+                    type = EventType.HARDWARE_FALLBACK,
+                    title = "Recording incomplete (${existing.lensLabel})",
+                    detail = "Case B — Requested=${requestedDurationMs}ms, ActualVideo=${validation.actualVideoDurationMs}ms. ${validation.diagnosisNote}",
+                    sessionId = existing.sessionId,
+                    segmentId = segmentId
+                )
             }
+            container.repository.enforceRollingBuffer(settings)
             if (settings.autoExportDailyCsv) {
                 val dateKey = ActivityClassifier.dateKeyOf(existing.startTimeMs)
                 container.csvExporter.exportDate(dateKey)
             }
             if (shouldQueueDrive) {
                 DriveSyncScheduler.scheduleDailyUpload(applicationContext, settings)
+                DriveSyncScheduler.enqueueImmediateOrConstrained(applicationContext, settings)
             }
         }
     }
@@ -1247,6 +1540,25 @@ class LoopCaptureService : Service(), LifecycleOwner {
                     rotateSegment()
                 }
                 delay(500L)
+            }
+        }
+    }
+
+    private fun startLocationTicker() {
+        locationLogJob?.cancel()
+        locationLogJob = serviceScope.launch {
+            while (isActive && shouldContinueLoop) {
+                delay(LocationLogScheduler.INTERVAL_MS)
+                if (!isActive || !shouldContinueLoop) break
+                val settings = container.settingsRepository.getCurrent()
+                if (settings.logLocationEnabled && LocationSnapshotCollector.hasLocationPermission(applicationContext)) {
+                    LocationSnapshotCollector.captureSnapshot(applicationContext, "Scheduled (30m)")?.let {
+                        container.repository.insertLocationLog(it)
+                        if (settings.autoExportDailyCsv) {
+                            container.csvExporter.exportDate(it.dateKey)
+                        }
+                    }
+                }
             }
         }
     }
@@ -1467,21 +1779,6 @@ class LoopCaptureService : Service(), LifecycleOwner {
                 recentWaveform = nextWave
             )
         }
-
-        val now = System.currentTimeMillis()
-        if (db >= currentSettings.spikeThresholdDb && now - lastSpikeLogMs > 12_000L) {
-            lastSpikeLogMs = now
-            serviceScope.launch {
-                container.repository.logEvent(
-                    type = EventType.AUDIO_SPIKE,
-                    title = "Sound spike detected",
-                    detail = "Reached ${"%.1f".format(Locale.US, db)} dB (threshold ${currentSettings.spikeThresholdDb} dB) on $effectiveMicLabel.",
-                    sessionId = activeSessionId,
-                    segmentId = activeSegmentId,
-                    peakDb = db
-                )
-            }
-        }
     }
 
     private fun amplitudeToDb(amplitude: Double): Double {
@@ -1510,6 +1807,8 @@ class LoopCaptureService : Service(), LifecycleOwner {
         wasCallActive = false
         timerJob?.cancel()
         timerJob = null
+        locationLogJob?.cancel()
+        locationLogJob = null
         audioMeterJob?.cancel()
         audioMeterJob = null
 
@@ -1543,9 +1842,17 @@ class LoopCaptureService : Service(), LifecycleOwner {
         serviceScope.launch {
             try {
                 container.settingsRepository.updateCaptureDesired(false)
-                if (pendingDualPair != null) {
-                    withTimeoutOrNull(8_000L) {
-                        pendingDualPair.mergeCompleted.await()
+                // Wait generously for both the just-stopped dual pair AND any prior rotating merge
+                // so the last front video always finishes getting its rear audio merged before stopSelf().
+                val pendingList = synchronized(inFlightMerges) {
+                    buildList {
+                        if (pendingDualPair != null) add(pendingDualPair.mergeCompleted)
+                        addAll(inFlightMerges)
+                    }.distinct()
+                }
+                if (pendingList.isNotEmpty()) {
+                    withTimeoutOrNull(180_000L) {
+                        pendingList.forEach { it.await() }
                     }
                     teardownCaptureHardware()
                 }
@@ -1560,6 +1867,13 @@ class LoopCaptureService : Service(), LifecycleOwner {
                         detail = "Recorded $closingSegmentCount segment(s) in session #$closingSessionId.",
                         sessionId = closingSessionId
                     )
+                }
+                val settings = container.settingsRepository.getCurrent()
+                if (settings.autoExportDailyCsv) {
+                    container.csvExporter.exportDate(ActivityClassifier.dateKeyOf(System.currentTimeMillis()))
+                }
+                if (settings.driveAutoUpload && !settings.driveAccountEmail.isNullOrBlank()) {
+                    DriveSyncScheduler.enqueueImmediateOrConstrained(applicationContext, settings)
                 }
             } catch (e: CancellationException) {
                 throw e

@@ -1,15 +1,18 @@
 package com.example.ui.settings
 
+import android.app.Activity
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.storage.LoopVaultStorage
 import com.example.capture.HardwareProbe
 import com.example.capture.LoopCaptureService
 import com.example.capture.LoopCaptureState
@@ -36,7 +39,8 @@ import kotlinx.coroutines.withContext
 data class SettingsUiState(
     val settings: RecorderSettings = RecorderSettings(),
     val capabilities: HardwareCapabilities = HardwareCapabilities(),
-    val isAuthorizingDrive: Boolean = false
+    val isAuthorizingDrive: Boolean = false,
+    val lastDriveAuthError: String? = null
 )
 
 class SettingsViewModel(
@@ -46,6 +50,7 @@ class SettingsViewModel(
 
     private val _capabilities = MutableStateFlow(HardwareProbe.probe(appContext))
     private val _isAuthorizing = MutableStateFlow(false)
+    private val _lastDriveAuthError = MutableStateFlow<String?>(null)
     private val _snackbarEvents = MutableSharedFlow<String>()
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
@@ -77,12 +82,14 @@ class SettingsViewModel(
     val uiState: StateFlow<SettingsUiState> = combine(
         container.settingsRepository.settingsFlow,
         _capabilities,
-        _isAuthorizing
-    ) { settings, caps, authorizing ->
+        _isAuthorizing,
+        _lastDriveAuthError
+    ) { settings, caps, authorizing, authError ->
         SettingsUiState(
             settings = settings,
             capabilities = caps,
-            isAuthorizingDrive = authorizing
+            isAuthorizingDrive = authorizing,
+            lastDriveAuthError = authError
         )
     }.stateIn(
         scope = viewModelScope,
@@ -94,10 +101,11 @@ class SettingsViewModel(
         _capabilities.value = HardwareProbe.probe(appContext)
     }
 
-    fun connectGoogleDrive() {
+    fun connectGoogleDrive(activity: Activity? = null) {
         viewModelScope.launch {
             _isAuthorizing.value = true
-            when (val outcome = GoogleDriveAuthManager.authorize(appContext)) {
+            _lastDriveAuthError.value = null
+            when (val outcome = GoogleDriveAuthManager.authorize(activity ?: appContext)) {
                 is DriveAuthOutcome.Authorized -> finishDriveSetup(outcome.accessToken)
                 is DriveAuthOutcome.NeedsResolution -> {
                     _isAuthorizing.value = false
@@ -105,19 +113,21 @@ class SettingsViewModel(
                 }
                 is DriveAuthOutcome.Failed -> {
                     _isAuthorizing.value = false
+                    _lastDriveAuthError.value = outcome.message
                     _snackbarEvents.emit(outcome.message)
                 }
             }
         }
     }
 
-    fun onDriveResolutionResult(data: Intent?) {
+    fun onDriveResolutionResult(resultCode: Int, data: Intent?) {
         viewModelScope.launch {
             _isAuthorizing.value = true
-            when (val outcome = GoogleDriveAuthManager.extractTokenFromResult(appContext, data)) {
+            when (val outcome = GoogleDriveAuthManager.extractTokenFromResult(appContext, resultCode, data)) {
                 is DriveAuthOutcome.Authorized -> finishDriveSetup(outcome.accessToken)
                 is DriveAuthOutcome.Failed -> {
                     _isAuthorizing.value = false
+                    _lastDriveAuthError.value = outcome.message
                     _snackbarEvents.emit(outcome.message)
                 }
                 is DriveAuthOutcome.NeedsResolution -> {
@@ -129,16 +139,45 @@ class SettingsViewModel(
 
     private suspend fun finishDriveSetup(accessToken: String) {
         val settings = container.settingsRepository.getCurrent()
-        val email = withContext(Dispatchers.IO) {
-            container.driveClient.fetchAccountEmail(accessToken).getOrNull()
-        } ?: "Connected Google Account"
-        val folderId = withContext(Dispatchers.IO) {
-            container.driveClient.findOrCreateFolder(accessToken, settings.driveFolderName).getOrNull()
+        val emailResult = withContext(Dispatchers.IO) {
+            container.driveClient.fetchAccountEmailVerified(accessToken)
         }
+        val emailErr = emailResult.exceptionOrNull()
+        if (emailErr != null) {
+            val raw = emailErr.localizedMessage.orEmpty()
+            val friendly = if (com.example.drive.DriveUploadClient.isDriveApiDisabledError(raw)) {
+                "Sign-in succeeded, but the Google Drive API is not enabled yet. Complete Step 1 in the setup checklist below, wait 1 minute, and tap Connect again."
+            } else {
+                "Could not verify Google Drive API access: $raw"
+            }
+            _lastDriveAuthError.value = friendly
+            _isAuthorizing.value = false
+            _snackbarEvents.emit(friendly)
+            return
+        }
+
+        val folderResult = withContext(Dispatchers.IO) {
+            container.driveClient.findOrCreateFolder(accessToken, settings.driveFolderName)
+        }
+        val folderId = folderResult.getOrElse { err ->
+            val raw = err.localizedMessage.orEmpty()
+            val friendly = if (com.example.drive.DriveUploadClient.isDriveApiDisabledError(raw)) {
+                "Google Drive API is still disabled in Google Cloud Console. Enable it in Step 1 below, then tap Connect again."
+            } else {
+                "Signed in, but could not access Drive folder '${settings.driveFolderName}': $raw"
+            }
+            _lastDriveAuthError.value = friendly
+            _isAuthorizing.value = false
+            _snackbarEvents.emit(friendly)
+            return
+        }
+
+        val email = emailResult.getOrNull() ?: "Connected Google Account"
         container.settingsRepository.updateDriveAccountEmail(email)
         container.settingsRepository.updateDriveFolderId(folderId)
+        _lastDriveAuthError.value = null
         _isAuthorizing.value = false
-        _snackbarEvents.emit("Google Drive connected ($email).")
+        _snackbarEvents.emit("Google Drive connected and verified ($email).")
         val refreshed = container.settingsRepository.getCurrent()
         if (refreshed.driveAutoUpload) {
             DriveSyncScheduler.scheduleDailyUpload(appContext, refreshed, replaceExisting = true)
@@ -180,10 +219,6 @@ class SettingsViewModel(
 
     fun setMaxStorageGb(gb: Float) {
         viewModelScope.launch { container.settingsRepository.updateMaxStorageGb(gb) }
-    }
-
-    fun setSpikeThresholdDb(db: Int) {
-        viewModelScope.launch { container.settingsRepository.updateSpikeThresholdDb(db) }
     }
 
     fun setCaptureMode(mode: CaptureMode) {
@@ -233,6 +268,14 @@ class SettingsViewModel(
         }
     }
 
+    fun setDeviceName(name: String) {
+        viewModelScope.launch {
+            container.settingsRepository.updateDeviceName(name)
+            val resolved = com.example.data.model.DeviceIdentity.resolve(name)
+            _snackbarEvents.emit("Device name set to $resolved (separate Drive folder).")
+        }
+    }
+
     fun setDailyDriveFolders(enabled: Boolean) {
         viewModelScope.launch { container.settingsRepository.updateDailyDriveFolders(enabled) }
     }
@@ -254,10 +297,70 @@ class SettingsViewModel(
     }
 
     fun setLogLocationEnabled(enabled: Boolean) {
-        viewModelScope.launch { container.settingsRepository.updateLogLocationEnabled(enabled) }
+        viewModelScope.launch {
+            container.settingsRepository.updateLogLocationEnabled(enabled)
+            com.example.activity.LocationLogScheduler.schedulePeriodic(
+                appContext,
+                enabled = enabled,
+                replaceExisting = true
+            )
+        }
     }
 
     fun setKeepAllRecordings(enabled: Boolean) {
         viewModelScope.launch { container.settingsRepository.updateKeepAllRecordings(enabled) }
+    }
+
+    fun setAutoScheduleEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            container.settingsRepository.updateAutoScheduleEnabled(enabled)
+            val updated = container.settingsRepository.getCurrent()
+            com.example.capture.RecordingScheduleManager.scheduleDailyWindow(appContext, updated)
+        }
+    }
+
+    fun setScheduleStart(hour: Int, minute: Int) {
+        viewModelScope.launch {
+            container.settingsRepository.updateScheduleStart(hour, minute)
+            val updated = container.settingsRepository.getCurrent()
+            com.example.capture.RecordingScheduleManager.scheduleDailyWindow(appContext, updated)
+        }
+    }
+
+    fun setScheduleEnd(hour: Int, minute: Int) {
+        viewModelScope.launch {
+            container.settingsRepository.updateScheduleEnd(hour, minute)
+            val updated = container.settingsRepository.getCurrent()
+            com.example.capture.RecordingScheduleManager.scheduleDailyWindow(appContext, updated)
+        }
+    }
+
+    fun setLocalFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            val current = container.settingsRepository.getCurrent()
+            val granted = LoopVaultStorage.takeFolderPermission(appContext, treeUri)
+            if (!granted) {
+                _snackbarEvents.emit("Could not keep access to that folder. Please pick another folder.")
+                return@launch
+            }
+            val uriStr = treeUri.toString()
+            if (!current.localFolderUri.isNullOrBlank() && current.localFolderUri != uriStr) {
+                LoopVaultStorage.releaseFolderPermission(appContext, current.localFolderUri)
+            }
+            val label = LoopVaultStorage.formatTreeLabel(treeUri)
+            LoopVaultStorage.setCustomRootFolder(appContext, uriStr, label)
+            container.settingsRepository.updateLocalFolder(uriStr, label)
+            _snackbarEvents.emit("Local storage folder set to $label.")
+        }
+    }
+
+    fun resetLocalFolderToPrivate() {
+        viewModelScope.launch {
+            val current = container.settingsRepository.getCurrent()
+            LoopVaultStorage.releaseFolderPermission(appContext, current.localFolderUri)
+            LoopVaultStorage.setCustomRootFolder(appContext, null, null)
+            container.settingsRepository.updateLocalFolder(null, null)
+            _snackbarEvents.emit("Switched to Private Hidden Vault (hidden from Files & Gallery).")
+        }
     }
 }

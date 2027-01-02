@@ -24,6 +24,16 @@ object LoopCaptureState {
     @Volatile
     var onPreviewProvidersChanged: (() -> Unit)? = null
 
+    @Volatile
+    private var activePlaybackLocation: String? = null
+
+    fun setActivePlaybackLocation(location: String?) {
+        activePlaybackLocation = location
+    }
+
+    fun isLocationInActivePlayback(location: String): Boolean =
+        location.isNotBlank() && activePlaybackLocation == location
+
     fun setPrimaryPreviewProvider(provider: Preview.SurfaceProvider?) {
         primaryPreviewSurfaceRef = provider?.let { WeakReference(it) }
         onPreviewProvidersChanged?.invoke()

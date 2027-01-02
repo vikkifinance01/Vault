@@ -337,15 +337,11 @@ fun ConsoleScreen(
                                 text = Formatters.dbLabel(uiState.telemetry.currentDb),
                                 style = TabularMetricStyle.copy(
                                     fontSize = 24.sp,
-                                    color = if (uiState.telemetry.currentDb >= uiState.settings.spikeThresholdDb) {
-                                        MaterialTheme.colorScheme.secondary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    }
+                                    color = MaterialTheme.colorScheme.onSurface
                                 )
                             )
                             Text(
-                                text = "peak ${Formatters.dbLabel(uiState.telemetry.peakDb)} · spike ${uiState.settings.spikeThresholdDb} dB",
+                                text = "peak ${Formatters.dbLabel(uiState.telemetry.peakDb)}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(bottom = 3.dp)
@@ -366,7 +362,6 @@ fun ConsoleScreen(
 
                 WaveformRibbon(
                     samples = uiState.telemetry.recentWaveform,
-                    thresholdFraction = (uiState.settings.spikeThresholdDb / 96f).coerceIn(0.25f, 0.95f),
                     isRecording = isRecording
                 )
             }

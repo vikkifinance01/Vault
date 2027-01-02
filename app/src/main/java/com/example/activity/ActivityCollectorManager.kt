@@ -75,7 +75,9 @@ object ActivityCollectorManager {
     suspend fun syncCallLogs(
         context: Context,
         repository: LoopVaultRepository,
-        sinceMs: Long = System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000L
+        sinceMs: Long = System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000L,
+        maxRows: Int = 250,
+        beforeMs: Long? = null
     ): Int = withContext(Dispatchers.IO) {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
             return@withContext 0
@@ -90,8 +92,16 @@ object ActivityCollectorManager {
             CallLog.Calls.DATE,
             CallLog.Calls.DURATION
         )
-        val selection = "${CallLog.Calls.DATE} >= ?"
-        val selectionArgs = arrayOf(sinceMs.toString())
+        val selection = if (beforeMs != null) {
+            "${CallLog.Calls.DATE} >= ? AND ${CallLog.Calls.DATE} < ?"
+        } else {
+            "${CallLog.Calls.DATE} >= ?"
+        }
+        val selectionArgs = if (beforeMs != null) {
+            arrayOf(sinceMs.toString(), beforeMs.toString())
+        } else {
+            arrayOf(sinceMs.toString())
+        }
 
         try {
             context.contentResolver.query(
@@ -109,7 +119,7 @@ object ActivityCollectorManager {
                 val durIdx = cursor.getColumnIndexOrThrow(CallLog.Calls.DURATION)
 
                 var count = 0
-                while (cursor.moveToNext() && count < 250) {
+                while (cursor.moveToNext() && count < maxRows) {
                     val callId = cursor.getLong(idIdx)
                     val number = cursor.getString(numIdx).orEmpty().ifBlank { "Unknown number" }
                     val name = cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }
@@ -159,6 +169,21 @@ object ActivityCollectorManager {
     }
 
     /**
+     * One-time historical import pulling all existing call logs from before [beforeMs].
+     */
+    suspend fun syncAllHistoricalCallLogs(
+        context: Context,
+        repository: LoopVaultRepository,
+        beforeMs: Long
+    ): Int = syncCallLogs(
+        context = context,
+        repository = repository,
+        sinceMs = 0L,
+        maxRows = 10_000,
+        beforeMs = beforeMs
+    )
+
+    /**
      * Imports real app foreground usage stats for the selected date when Usage Access is granted.
      */
     suspend fun syncUsageStatsForDate(
@@ -180,7 +205,7 @@ object ActivityCollectorManager {
 
         val pm = context.packageManager
         val entries = stats
-            .filter { it.totalTimeInForeground >= 10_000L }
+            .filter { it.totalTimeInForeground >= 10_000L && it.packageName != context.packageName }
             .sortedByDescending { it.totalTimeInForeground }
             .take(40)
             .map { stat ->

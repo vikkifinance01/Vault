@@ -29,10 +29,15 @@ class AppContainer private constructor(context: Context) {
         activityLogDao = database.activityLogDao(),
         locationLogDao = database.locationLogDao(),
         callRecordingDao = database.callRecordingDao(),
-        dailyCsvDao = database.dailyCsvDao()
+        dailyCsvDao = database.dailyCsvDao(),
+        settingsRepository = settingsRepository
     )
     val driveClient: DriveUploadClient = DriveUploadClient()
     val aiLogRepository: AiLogRepository = AiLogRepository()
+
+    init {
+        com.example.activity.ConnectivityStatusMonitor.start(appContext, repository)
+    }
 
     companion object {
         @Volatile

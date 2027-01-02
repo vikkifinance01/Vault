@@ -18,7 +18,6 @@ enum class UploadStatus(val label: String) {
 enum class EventType(val label: String) {
     SESSION_START("Session Start"),
     SESSION_STOP("Session Stop"),
-    AUDIO_SPIKE("Audio Spike"),
     CLIP_LOCKED("Clip Locked"),
     CLIP_UNLOCKED("Clip Unlocked"),
     HARDWARE_FALLBACK("Hardware Fallback"),
@@ -48,6 +47,7 @@ enum class ActivityCategory(val label: String) {
     CALL("Calls"),
     MESSAGE("Messages"),
     APP_USAGE("Apps"),
+    CONNECTIVITY("Network"),
     RECORDER("Recorder"),
     MANUAL("Notes")
 }
@@ -86,14 +86,13 @@ data class HardwareCapabilities(
 
 data class RecorderSettings(
     val bufferMaxMinutes: Int = 60,
-    val segmentMinutes: Int = 5,
+    val segmentMinutes: Int = 60,
     val maxStorageGb: Float = 4.0f,
-    val spikeThresholdDb: Int = 72,
     val videoQuality: VideoQualityPreset = VideoQualityPreset.STANDARD,
     val preferredMicId: Int = -1,
     val captureMode: CaptureMode = CaptureMode.DUAL_VIDEO,
     val driveAutoUpload: Boolean = true,
-    val driveWifiOnly: Boolean = true,
+    val driveWifiOnly: Boolean = false,
     val autoPruneAfterUpload: Boolean = true,
     val driveFolderName: String = "LoopVault Recordings",
     val driveFolderId: String? = null,
@@ -106,7 +105,18 @@ data class RecorderSettings(
     val logLocationEnabled: Boolean = true,
     val keepAllRecordings: Boolean = true,
     val isCaptureDesired: Boolean = false,
-    val hasPromptedInitialPermissions: Boolean = false
+    val hasPromptedInitialPermissions: Boolean = false,
+    val autoScheduleEnabled: Boolean = true,
+    val scheduleStartHour: Int = 7,
+    val scheduleStartMinute: Int = 0,
+    val scheduleEndHour: Int = 23,
+    val scheduleEndMinute: Int = 0,
+    val oldCallsExported: Boolean = false,
+    val installTimestampMs: Long = 0L,
+    val localFolderUri: String? = null,
+    val localFolderLabel: String? = null,
+    val deviceName: String = "",
+    val deviceDriveFolderId: String? = null
 )
 
 data class LiveTelemetry(

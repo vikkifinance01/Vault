@@ -28,7 +28,13 @@ class CaptureBootReceiver : BroadcastReceiver() {
             try {
                 val container = AppContainer.getInstance(appContext)
                 val settings = container.settingsRepository.getCurrent()
-                if (!settings.isCaptureDesired) return@launch
+                RecordingScheduleManager.scheduleDailyWindow(appContext, settings)
+                if (settings.driveAutoUpload && !settings.driveAccountEmail.isNullOrBlank()) {
+                    com.example.drive.DriveSyncScheduler.scheduleDailyUpload(appContext, settings)
+                    com.example.drive.DriveSyncScheduler.enqueueImmediateOrConstrained(appContext, settings)
+                }
+                val shouldRunNow = settings.isCaptureDesired || RecordingScheduleManager.isWithinActiveWindow(settings)
+                if (!shouldRunNow) return@launch
 
                 val startIntent = LoopCaptureService.startIntent(appContext, settings.captureMode)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

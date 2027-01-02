@@ -6,4 +6,10 @@
     <files-path
         name="activity_csv"
         path="activity_csv/" />
+    <files-path
+        name="vault_int"
+        path="." />
+    <external-files-path
+        name="vault_ext"
+        path="." />
 </paths>

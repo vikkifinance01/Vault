@@ -187,7 +187,18 @@ private fun LoopVaultApp(
 
     LaunchedEffect(Unit) {
         val current = container.settingsRepository.getCurrent()
+        val firstInstall = try {
+            appContext.packageManager.getPackageInfo(appContext.packageName, 0).firstInstallTime
+        } catch (_: Exception) {
+            System.currentTimeMillis()
+        }
+        container.settingsRepository.ensureInstallTimestampMs(firstInstall)
+        com.example.capture.RecordingScheduleManager.scheduleDailyWindow(appContext, current)
         com.example.drive.DriveSyncScheduler.scheduleDailyUpload(appContext, current)
+        if (current.driveAutoUpload && !current.driveAccountEmail.isNullOrBlank()) {
+            com.example.drive.DriveSyncScheduler.enqueueImmediateOrConstrained(appContext, current)
+        }
+        com.example.activity.LocationLogScheduler.schedulePeriodic(appContext, current.logLocationEnabled)
         if (!current.hasPromptedInitialPermissions) {
             val perms = buildList {
                 add(Manifest.permission.CAMERA)

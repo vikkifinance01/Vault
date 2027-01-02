@@ -199,7 +199,7 @@ class LoopVaultRepository(
         peakDb: Double? = null
     ) {
         val now = System.currentTimeMillis()
-        val id = eventLogDao.insert(
+        eventLogDao.insert(
             EventLogEntry(
                 timestampMs = now,
                 sessionId = sessionId,
@@ -210,19 +210,10 @@ class LoopVaultRepository(
                 peakDb = peakDb
             )
         )
-        // Mirror recorder lifecycle events into unified daily activity CSV log.
-        activityLogDao.insertIgnore(
-            ActivityLogEntry(
-                uniqueKey = "rec_event_$id",
-                timestampMs = now,
-                dateKey = ActivityClassifier.dateKeyOf(now),
-                category = ActivityCategory.RECORDER.name,
-                source = "LoopVault",
-                direction = ActivityDirection.SYSTEM.name,
-                title = title,
-                detail = detail
-            )
-        )
+    }
+
+    suspend fun purgeSelfActivitySpam(packageName: String) {
+        activityLogDao.deleteSelfSpam(packageName)
     }
 
     val availableActivityDatesFlow: Flow<List<String>> = activityLogDao.observeAvailableDates()
@@ -260,11 +251,17 @@ class LoopVaultRepository(
     suspend fun markActivityDateSynced(dateKey: String, status: UploadStatus) =
         activityLogDao.updateSyncStatusForDate(dateKey, status.name)
 
+    suspend fun markActivityMonthSynced(monthKey: String, status: UploadStatus) =
+        activityLogDao.updateSyncStatusForMonth(monthKey, status.name)
+
     fun observeLocationsByDate(dateKey: String): Flow<List<LocationLogEntry>> =
         locationLogDao.observeByDate(dateKey)
 
     suspend fun insertLocationLog(entry: LocationLogEntry): Long =
         locationLogDao.insert(entry)
+
+    suspend fun getLatestLocationTimestampMs(): Long? =
+        locationLogDao.getLatestTimestampMs()
 
     suspend fun deleteLocationLog(id: Long) =
         locationLogDao.deleteById(id)
@@ -283,6 +280,9 @@ class LoopVaultRepository(
 
     suspend fun countPendingCallRecordingsForDate(dateKey: String): Int =
         callRecordingDao.countPendingForDate(dateKey)
+
+    suspend fun countPendingCallRecordingsForMonth(monthKey: String): Int =
+        callRecordingDao.countPendingForMonth(monthKey)
 
     suspend fun markCallRecordingSynced(id: Long, driveFileId: String) =
         callRecordingDao.markSynced(id, driveFileId)

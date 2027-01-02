@@ -184,7 +184,7 @@ fun LogsScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Local: ${LoopVaultStorage.dateFolderLabel(uiState.selectedDateKey)}",
+                                text = "Local: ${LoopVaultStorage.dateFolderLabel(uiState.selectedDateKey, context)}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -233,18 +233,26 @@ fun LogsScreen(
                         )
                     }
 
-                    val totalWorkbookRows = uiState.clipCountForDay +
-                        uiState.activityCountForDay +
-                        uiState.locationCountForDay +
-                        uiState.callRecordingCountForDay
+                    val totalWorkbookRows = csv?.rowCount ?: (
+                        uiState.clipCountForDay +
+                            uiState.activityCountForDay +
+                            uiState.locationCountForDay +
+                            uiState.callRecordingCountForDay
+                        )
+                    val monthLabel = uiState.selectedDateKey.take(7)
+                    val sheetCountText = if (uiState.settings.oldCallsExported) {
+                        "5 sheets"
+                    } else {
+                        "4 sheets"
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "$totalWorkbookRows rows · 5 sheets · ${
-                                if (csv != null && csv.byteSize > 0L) Formatters.bytesLabel(csv.byteSize) else "Auto-saved .xlsx"
+                            text = "$monthLabel Master · $totalWorkbookRows rows · $sheetCountText · ${
+                                if (csv != null && csv.byteSize > 0L) Formatters.bytesLabel(csv.byteSize) else ".xlsx"
                             }",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurface
@@ -272,7 +280,7 @@ fun LogsScreen(
                                 val path = csv?.localPath
                                 if (path.isNullOrBlank() || !LoopVaultStorage.exists(context, path)) {
                                     viewModel.exportCsvNow()
-                                    onShowMessage("Preparing daily Excel workbook — tap Share again in a moment.")
+                                    onShowMessage("Preparing monthly master Excel workbook — tap Share again in a moment.")
                                 } else {
                                     val uri = LoopVaultStorage.toShareUri(context, path)
                                     if (uri == null) {
@@ -284,7 +292,7 @@ fun LogsScreen(
                                                 putExtra(Intent.EXTRA_STREAM, uri)
                                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                             }
-                                            context.startActivity(Intent.createChooser(share, "Share daily Excel (.xlsx)"))
+                                            context.startActivity(Intent.createChooser(share, "Share master Excel (.xlsx)"))
                                         } catch (e: Exception) {
                                             onShowMessage(e.localizedMessage ?: "Unable to share Excel file.")
                                         }
@@ -321,6 +329,30 @@ fun LogsScreen(
                         Icon(Icons.Outlined.PhoneInTalk, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Import Call Recording into Date Folder")
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            if (!uiState.collectorStatus.callLogPermissionGranted) {
+                                onShowMessage("Grant Device Call Log permission in Settings first.")
+                            } else {
+                                viewModel.exportOldCallsOneTime()
+                            }
+                        },
+                        enabled = !uiState.isSyncing,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("export_old_calls_button")
+                    ) {
+                        Icon(Icons.Outlined.ReceiptLong, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            if (uiState.settings.oldCallsExported) {
+                                "Refresh 'Old Call Details' Sheet"
+                            } else {
+                                "Export Old Call Data (One-Time Sheet)"
+                            }
+                        )
                     }
                 }
             }

@@ -2,6 +2,7 @@ package com.example.activity
 
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
+import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -28,6 +29,7 @@ object XlsxWorkbookWriter {
 
         val out = ByteArrayOutputStream()
         ZipOutputStream(out).use { zip ->
+            zip.setLevel(Deflater.BEST_COMPRESSION)
             writeEntry(zip, "[Content_Types].xml", buildContentTypesXml(safeSheets.size))
             writeEntry(zip, "_rels/.rels", buildRootRelsXml())
             writeEntry(zip, "xl/workbook.xml", buildWorkbookXml(safeSheets))

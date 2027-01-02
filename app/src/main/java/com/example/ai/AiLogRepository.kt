@@ -37,11 +37,11 @@ class AiLogRepository {
 
         private const val SYSTEM_PROMPT = """
 You are LoopVault's deep-thinking log analyst.
-Analyze ONLY the real recording session logs, segment metadata, audio spike events, mobile activity logs (calls, payments, messages, app usage), Drive sync statuses, and hardware capability facts provided in the prompt.
+Analyze ONLY the real recording session logs, segment metadata, mobile activity logs (calls, payments, messages, app usage), Drive sync statuses, and hardware capability facts provided in the prompt.
 Rules:
 1. Cite exact timestamps, segment IDs, peak decibel values, payment amounts/directions, call durations, and upload statuses whenever relevant.
 2. Never fabricate recordings, payments, calls, transcripts, or events that are not present in the logs. If there is no data yet for the selected scope, state that clearly and suggest what to enable or record.
-3. Highlight anomalies clearly: high dB spikes, large/unusual payments, missed calls, hardware fallbacks, unexpected gaps, or failed Drive/CSV uploads.
+3. Highlight anomalies clearly: large/unusual payments, missed calls, hardware fallbacks, unexpected gaps, or failed Drive/Excel uploads.
 4. Keep responses well-structured, concise, and calm with clear section headings or short bullets.
 """
     }
@@ -127,7 +127,6 @@ Rules:
         sb.appendLine("- Dual concurrent cameras supported: ${capabilities.supportsConcurrentDualCamera}")
         sb.appendLine("- Detected mics: ${capabilities.microphones.joinToString { it.label }.ifBlank { "Default only" }}")
         sb.appendLine("- Rolling buffer: ${settings.bufferMaxMinutes}m max / ${settings.segmentMinutes}m segments / ${settings.maxStorageGb}GB cap")
-        sb.appendLine("- Audio spike threshold: ${settings.spikeThresholdDb} dB")
         sb.appendLine("- Drive auto-upload: ${settings.driveAutoUpload} (Daily YYYY-MM-DD folders: ${settings.dailyDriveFolders}, Wi-Fi only: ${settings.driveWifiOnly}, Folder: ${settings.driveFolderName}, Connected: ${!settings.driveAccountEmail.isNullOrBlank()})")
         sb.appendLine()
 

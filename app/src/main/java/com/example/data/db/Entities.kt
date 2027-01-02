@@ -46,7 +46,12 @@ data class MediaSegment(
     val driveFileId: String? = null,
     val retryCount: Int = 0,
     val lastError: String? = null,
-    val localDeletedAfterSync: Boolean = false
+    val localDeletedAfterSync: Boolean = false,
+    val requestedDurationMs: Long = 0L,
+    val actualVideoDurationMs: Long = 0L,
+    val actualAudioDurationMs: Long = 0L,
+    val integrityStatus: String = "PENDING",
+    val integrityDetail: String? = null
 )
 
 @Entity(

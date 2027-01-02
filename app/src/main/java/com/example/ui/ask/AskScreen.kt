@@ -55,7 +55,7 @@ import com.example.ui.util.Formatters
 
 private val QUICK_PROMPTS = listOf(
     "Summarize today's recording sessions and key highlights.",
-    "Analyze all loud sound spikes and when they happened.",
+    "Summarize today's calls, locations, and top app usage.",
     "Audit recording gaps, hardware fallbacks, or errors.",
     "Check Google Drive backup status and unprotected clips."
 )
@@ -162,7 +162,7 @@ fun AskScreen(
                             )
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "LoopVault sends only your real session logs, audio spike peaks, hardware notes, and Drive sync metadata in the selected scope to gemini-4-carbon with high thinking.",
+                                text = "LoopVault sends only your real session logs, peak audio levels, hardware notes, and Drive sync metadata in the selected scope to gemini-4-carbon with high thinking.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -288,7 +288,7 @@ fun AskScreen(
                     OutlinedTextField(
                         value = uiState.inputText,
                         onValueChange = { viewModel.updateInput(it) },
-                        placeholder = { Text("Ask about spikes, gaps, or Drive sync…") },
+                        placeholder = { Text("Ask about calls, gaps, or Drive sync…") },
                         maxLines = 3,
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = MaterialTheme.colorScheme.primary,

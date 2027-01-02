@@ -72,7 +72,7 @@ enum class LogsFilter(val label: String) {
     PAYMENTS("Payments"),
     MESSAGES("Messages"),
     APP_USAGE("Apps"),
-    RECORDER("Recorder")
+    CONNECTIVITY("Network")
 }
 
 data class LogsUiState(
@@ -105,6 +105,12 @@ class LogsViewModel(
     private val _snackbarEvents = MutableSharedFlow<String>()
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
+    init {
+        viewModelScope.launch {
+            container.repository.purgeSelfActivitySpam(appContext.packageName)
+        }
+    }
+
     private val entriesForDateFlow = _selectedDateKey.flatMapLatest { dateKey ->
         container.repository.observeActivitiesByDate(dateKey)
     }
@@ -118,7 +124,7 @@ class LogsViewModel(
     }
 
     private val csvForDateFlow = _selectedDateKey.flatMapLatest { dateKey ->
-        container.repository.observeDailyCsvByDate(dateKey)
+        container.repository.observeDailyCsvByDate(dateKey.take(7))
     }
 
     private data class MetaState(
@@ -163,12 +169,13 @@ class LogsViewModel(
     ) { meta, rec, storage ->
         val (dayStart, dayEnd) = dayBoundsMillis(meta.dateKey)
         val daySegments = rec.segments.filter { it.startTimeMs in dayStart..dayEnd }
+        val visibleActivities = rec.activities.filter { it.category != ActivityCategory.RECORDER.name }
 
         val merged = buildList(
-            daySegments.size + rec.activities.size + rec.locations.size + rec.callRecordings.size
+            daySegments.size + visibleActivities.size + rec.locations.size + rec.callRecordings.size
         ) {
             daySegments.forEach { add(LogsTimelineItem.ClipItem(it)) }
-            rec.activities.forEach { add(LogsTimelineItem.ActivityItem(it)) }
+            visibleActivities.forEach { add(LogsTimelineItem.ActivityItem(it)) }
             rec.locations.forEach { add(LogsTimelineItem.LocationItem(it)) }
             rec.callRecordings.forEach { add(LogsTimelineItem.CallRecordingItem(it)) }
         }.sortedByDescending { it.timestampMs }
@@ -185,7 +192,7 @@ class LogsViewModel(
             allItemsForDay = merged,
             filterCounts = counts,
             clipCountForDay = daySegments.size,
-            activityCountForDay = rec.activities.size,
+            activityCountForDay = visibleActivities.size,
             locationCountForDay = rec.locations.size,
             callRecordingCountForDay = rec.callRecordings.size,
             totalLocalBytes = storage.totalLocalBytes,
@@ -209,7 +216,7 @@ class LogsViewModel(
         LogsFilter.PAYMENTS -> item is LogsTimelineItem.ActivityItem && item.entry.category == ActivityCategory.PAYMENT.name
         LogsFilter.MESSAGES -> item is LogsTimelineItem.ActivityItem && item.entry.category == ActivityCategory.MESSAGE.name
         LogsFilter.APP_USAGE -> item is LogsTimelineItem.ActivityItem && item.entry.category == ActivityCategory.APP_USAGE.name
-        LogsFilter.RECORDER -> item is LogsTimelineItem.ActivityItem && item.entry.category == ActivityCategory.RECORDER.name
+        LogsFilter.CONNECTIVITY -> item is LogsTimelineItem.ActivityItem && item.entry.category == ActivityCategory.CONNECTIVITY.name
     }
 
     fun refreshCollectorStatus() {
@@ -284,7 +291,7 @@ class LogsViewModel(
                 buildString {
                     append("Synced $addedCalls call(s), $addedUsage app(s)")
                     if (capturedLocation) append(", 1 location")
-                    append(". Excel ready (${exported.rowCount} rows).")
+                    append(". Master Excel updated (${exported.rowCount} rows in ${exported.dateKey}).")
                     if (driveReady) append(" Drive sync triggered.")
                 }
             )
@@ -330,12 +337,45 @@ class LogsViewModel(
                 filePath = copied.location,
                 byteSize = sizeBytes,
                 uploadStatus = UploadStatus.QUEUED.name,
-                note = "Imported into ${LoopVaultStorage.callRecordingsFolderLabel(dateKey)}"
+                note = "Imported into ${LoopVaultStorage.callRecordingsFolderLabel(dateKey, appContext)}"
             )
             container.repository.insertCallRecording(entry)
             container.csvExporter.exportDate(dateKey)
+            val settings = container.settingsRepository.getCurrent()
+            if (settings.driveAutoUpload && !settings.driveAccountEmail.isNullOrBlank()) {
+                DriveSyncScheduler.enqueueImmediateOrConstrained(appContext, settings)
+            }
             _isSyncing.value = false
-            _snackbarEvents.emit("Saved ${copied.displayName} into $dateKey/call_recordings & Excel.")
+            _snackbarEvents.emit("Saved ${copied.displayName} into $dateKey/call_recordings & Call Records sheet.")
+        }
+    }
+
+    fun exportOldCallsOneTime() {
+        viewModelScope.launch {
+            _isSyncing.value = true
+            refreshCollectorStatus()
+            val settings = container.settingsRepository.getCurrent()
+            val dateKey = _selectedDateKey.value
+            val (todayStart, _) = dayBoundsMillis(ActivityClassifier.dateKeyOf(System.currentTimeMillis()))
+            val cutoffMs = if (settings.installTimestampMs > 0L && settings.installTimestampMs < todayStart) {
+                settings.installTimestampMs
+            } else {
+                todayStart
+            }
+            val importedCount = ActivityCollectorManager.syncAllHistoricalCallLogs(
+                context = appContext,
+                repository = container.repository,
+                beforeMs = cutoffMs
+            )
+            container.settingsRepository.markOldCallsExported()
+            val exported = container.csvExporter.exportDate(dateKey)
+            if (settings.driveAutoUpload && !settings.driveAccountEmail.isNullOrBlank()) {
+                DriveSyncScheduler.enqueueImmediateOrConstrained(appContext, settings)
+            }
+            _isSyncing.value = false
+            _snackbarEvents.emit(
+                "Exported $importedCount old call record(s) into the 'Old Call Details' Excel sheet (${exported.rowCount} total rows)."
+            )
         }
     }
 
@@ -344,7 +384,8 @@ class LogsViewModel(
             _isSyncing.value = true
             val record = container.csvExporter.exportDate(_selectedDateKey.value)
             _isSyncing.value = false
-            _snackbarEvents.emit("Saved ${record.rowCount} rows to loopvault_activity_${record.dateKey}.xlsx")
+            val fileName = LoopVaultStorage.displayName(appContext, record.localPath)
+            _snackbarEvents.emit("Saved ${record.rowCount} rows to $fileName")
         }
     }
 
@@ -369,7 +410,7 @@ class LogsViewModel(
             )
             _snackbarEvents.emit(
                 if (record.rowCount > 0) {
-                    "Queued $dateKey Excel, call audio & clips for Google Drive."
+                    "Queued ${record.dateKey} master Excel, call audio & clips for Google Drive."
                 } else {
                     "Triggered Google Drive upload for pending files."
                 }

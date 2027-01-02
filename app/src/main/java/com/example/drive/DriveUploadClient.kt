@@ -13,6 +13,11 @@ import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
+data class DriveUploadReceipt(
+    val fileId: String,
+    val sizeBytes: Long?
+)
+
 class DriveUploadClient {
 
     private val httpClient = OkHttpClient.Builder()
@@ -72,15 +77,20 @@ class DriveUploadClient {
         }
     }
 
-    fun fetchAccountEmail(accessToken: String): Result<String?> = runCatching {
+    fun fetchAccountEmail(accessToken: String): Result<String?> =
+        fetchAccountEmailVerified(accessToken).recover { null }
+
+    fun fetchAccountEmailVerified(accessToken: String): Result<String?> = runCatching {
         val req = Request.Builder()
             .url("https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)")
             .addHeader("Authorization", "Bearer $accessToken")
             .get()
             .build()
         httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return@runCatching null
             val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                error("Drive API verification failed (HTTP ${resp.code}): ${extractErrorMessage(body)}")
+            }
             JSONObject(body).optJSONObject("user")?.optString("emailAddress")?.takeIf { it.isNotBlank() }
         }
     }
@@ -115,7 +125,27 @@ class DriveUploadClient {
         description: String,
         openStream: () -> java.io.InputStream?,
         onProgress: (Int) -> Unit
-    ): Result<String> = runCatching {
+    ): Result<String> = uploadStreamMultipartVerified(
+        accessToken = accessToken,
+        folderId = folderId,
+        displayName = displayName,
+        contentLength = contentLength,
+        mimeType = mimeType,
+        description = description,
+        openStream = openStream,
+        onProgress = onProgress
+    ).map { it.fileId }
+
+    fun uploadStreamMultipartVerified(
+        accessToken: String,
+        folderId: String,
+        displayName: String,
+        contentLength: Long,
+        mimeType: String,
+        description: String,
+        openStream: () -> java.io.InputStream?,
+        onProgress: (Int) -> Unit
+    ): Result<DriveUploadReceipt> = runCatching {
         require(contentLength > 0L) { "File is missing or empty." }
 
         val boundary = "loopvault_${UUID.randomUUID().toString().replace("-", "")}"
@@ -165,7 +195,7 @@ class DriveUploadClient {
         }
 
         val req = Request.Builder()
-            .url("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id")
+            .url("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,size")
             .addHeader("Authorization", "Bearer $accessToken")
             .post(requestBody)
             .build()
@@ -175,8 +205,12 @@ class DriveUploadClient {
             if (!resp.isSuccessful) {
                 error("Drive upload failed (HTTP ${resp.code}): ${extractErrorMessage(body)}")
             }
+            val json = JSONObject(body)
             onProgress(100)
-            JSONObject(body).getString("id")
+            DriveUploadReceipt(
+                fileId = json.getString("id"),
+                sizeBytes = json.optString("size").toLongOrNull()
+            )
         }
     }
 
@@ -195,10 +229,17 @@ class DriveUploadClient {
         fileId: String,
         bytes: ByteArray,
         mimeType: String
-    ): Result<String> = runCatching {
-        require(bytes.isNotEmpty()) { "CSV content is empty." }
+    ): Result<String> = updateBytesMediaVerified(accessToken, fileId, bytes, mimeType).map { it.fileId }
+
+    fun updateBytesMediaVerified(
+        accessToken: String,
+        fileId: String,
+        bytes: ByteArray,
+        mimeType: String
+    ): Result<DriveUploadReceipt> = runCatching {
+        require(bytes.isNotEmpty()) { "File content is empty." }
         val req = Request.Builder()
-            .url("https://www.googleapis.com/upload/drive/v3/files/$fileId?uploadType=media&fields=id")
+            .url("https://www.googleapis.com/upload/drive/v3/files/$fileId?uploadType=media&fields=id,size")
             .addHeader("Authorization", "Bearer $accessToken")
             .patch(bytes.toRequestBody(mimeType.toMediaType()))
             .build()
@@ -206,9 +247,55 @@ class DriveUploadClient {
         httpClient.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                error("Drive CSV update failed (HTTP ${resp.code}): ${extractErrorMessage(body)}")
+                error("Drive file update failed (HTTP ${resp.code}): ${extractErrorMessage(body)}")
             }
-            JSONObject(body).optString("id", fileId)
+            val json = JSONObject(body)
+            DriveUploadReceipt(
+                fileId = json.optString("id", fileId),
+                sizeBytes = json.optString("size").toLongOrNull()
+            )
+        }
+    }
+
+    /**
+     * Confirms Google Drive reports the uploaded file as non-trashed and with a byte size
+     * matching [expectedBytes] before local cleanup is permitted.
+     */
+    fun verifyRemoteFileSize(
+        accessToken: String,
+        fileId: String,
+        expectedBytes: Long,
+        knownRemoteSize: Long? = null
+    ): Result<Boolean> = runCatching {
+        if (fileId.isBlank() || expectedBytes <= 0L) return@runCatching false
+        if (knownRemoteSize != null) {
+            return@runCatching knownRemoteSize == expectedBytes
+        }
+        val req = Request.Builder()
+            .url("https://www.googleapis.com/drive/v3/files/$fileId?fields=id,size,trashed")
+            .addHeader("Authorization", "Bearer $accessToken")
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                error("Drive verification check failed (HTTP ${resp.code}): ${extractErrorMessage(body)}")
+            }
+            val json = JSONObject(body)
+            val trashed = json.optBoolean("trashed", false)
+            val remoteSize = json.optString("size").toLongOrNull()
+            !trashed && remoteSize != null && remoteSize == expectedBytes
+        }
+    }
+
+    companion object {
+        fun isDriveApiDisabledError(message: String?): Boolean {
+            if (message.isNullOrBlank()) return false
+            val lower = message.lowercase()
+            return lower.contains("accessnotconfigured") ||
+                lower.contains("has not been used") ||
+                lower.contains("is disabled") ||
+                lower.contains("enable it by visiting")
         }
     }
 

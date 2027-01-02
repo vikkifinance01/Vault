@@ -31,7 +31,11 @@ import androidx.compose.material.icons.outlined.Payments
 import androidx.compose.material.icons.outlined.PhoneInTalk
 import androidx.compose.material.icons.outlined.PlayCircleOutline
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.SignalCellularAlt
+import androidx.compose.material.icons.outlined.SignalCellularOff
 import androidx.compose.material.icons.outlined.Videocam
+import androidx.compose.material.icons.outlined.Wifi
+import androidx.compose.material.icons.outlined.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -54,6 +58,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.capture.LoopCaptureState
 import com.example.data.db.ActivityLogEntry
 import com.example.data.db.CallRecordingEntry
 import com.example.data.db.LocationLogEntry
@@ -265,6 +270,21 @@ internal fun ActivityTimelineCard(
             MaterialTheme.colorScheme.primary,
             MaterialTheme.colorScheme.primaryContainer
         )
+        ActivityCategory.CONNECTIVITY.name -> {
+            val isOn = entry.direction.equals("ON", ignoreCase = true)
+            val isWifi = entry.source.equals("Wi-Fi", ignoreCase = true)
+            val netIcon = when {
+                isWifi && isOn -> Icons.Outlined.Wifi
+                isWifi -> Icons.Outlined.WifiOff
+                isOn -> Icons.Outlined.SignalCellularAlt
+                else -> Icons.Outlined.SignalCellularOff
+            }
+            Triple(
+                netIcon,
+                if (isOn) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
+                if (isOn) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.errorContainer
+            )
+        }
         ActivityCategory.RECORDER.name -> Triple(
             Icons.Outlined.GraphicEq,
             MaterialTheme.colorScheme.tertiary,
@@ -376,14 +396,17 @@ internal fun SegmentDetailContent(
     var isAudioPlaying by remember { mutableStateOf(false) }
     var audioPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
 
-    DisposableEffect(segment.id) {
+    DisposableEffect(segment.id, segment.filePath) {
+        LoopCaptureState.setActivePlaybackLocation(segment.filePath)
         onDispose {
+            LoopCaptureState.setActivePlaybackLocation(null)
             try {
                 audioPlayer?.stop()
                 audioPlayer?.release()
             } catch (_: Exception) {
             }
             audioPlayer = null
+            isAudioPlaying = false
         }
     }
 
@@ -412,9 +435,21 @@ internal fun SegmentDetailContent(
                         val controller = MediaController(ctx)
                         controller.setAnchorView(this)
                         setMediaController(controller)
+                        tag = playbackUri.toString()
                         setVideoURI(playbackUri)
                         setOnPreparedListener { mp -> mp.isLooping = false }
                     }
+                },
+                update = { videoView ->
+                    val targetUriString = playbackUri.toString()
+                    if (videoView.tag as? String != targetUriString) {
+                        videoView.stopPlayback()
+                        videoView.tag = targetUriString
+                        videoView.setVideoURI(playbackUri)
+                    }
+                },
+                onRelease = { videoView ->
+                    videoView.stopPlayback()
                 },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -687,7 +722,7 @@ internal fun CallRecordingTimelineCard(
             }
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "${LoopVaultStorage.callRecordingsFolderLabel(entry.dateKey)}/$fileName",
+                text = "${LoopVaultStorage.callRecordingsFolderLabel(entry.dateKey, context)}/$fileName",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2,

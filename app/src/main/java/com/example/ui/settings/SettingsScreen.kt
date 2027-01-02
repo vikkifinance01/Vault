@@ -2,11 +2,15 @@ package com.example.ui.settings
 
 import android.Manifest
 import android.app.Activity
+import android.app.TimePickerDialog
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import com.example.capture.RecordingScheduleManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -32,6 +36,7 @@ import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Mic
@@ -73,7 +78,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.activity.ActivityCollectorManager
 import com.example.data.model.CaptureMode
+import com.example.data.model.DeviceIdentity
 import com.example.data.model.VideoQualityPreset
+import com.example.data.storage.LoopVaultStorage
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.SlateCard
 import com.example.ui.components.StatusBadge
@@ -89,7 +96,9 @@ fun SettingsScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val settings = uiState.settings
+    val resolvedDeviceName = remember(settings.deviceName) { DeviceIdentity.resolve(settings.deviceName) }
     var folderDraft by remember(settings.driveFolderName) { mutableStateOf(settings.driveFolderName) }
+    var deviceNameDraft by remember(resolvedDeviceName) { mutableStateOf(resolvedDeviceName) }
     var permRefreshKey by remember { mutableIntStateOf(0) }
 
     val runtimePermLauncher = rememberLauncherForActivityResult(
@@ -127,10 +136,14 @@ fun SettingsScreen(
     val authLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            viewModel.onDriveResolutionResult(result.data)
-        } else {
-            onShowMessage("Google Drive authorization was cancelled.")
+        viewModel.onDriveResolutionResult(result.resultCode, result.data)
+    }
+
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.setLocalFolder(uri)
         }
     }
 
@@ -188,7 +201,7 @@ fun SettingsScreen(
                     PermissionRow(
                         icon = Icons.Outlined.Mic,
                         title = "Microphone",
-                        subtitle = "Audio capture and acoustic spike detection.",
+                        subtitle = "Continuous background audio capture.",
                         granted = micGranted,
                         actionLabel = "Grant",
                         testTag = "settings_grant_mic",
@@ -232,7 +245,7 @@ fun SettingsScreen(
                     PermissionRow(
                         icon = Icons.Outlined.LocationOn,
                         title = "Location (GPS, Wi-Fi & Tower)",
-                        subtitle = "Logs coordinates, Wi-Fi APs & cell towers in daily Excel.",
+                        subtitle = "Logs coordinates, Wi-Fi APs & cell towers in monthly master Excel.",
                         granted = collectorStatus.locationPermissionGranted,
                         actionLabel = "Grant",
                         testTag = "settings_grant_location",
@@ -310,7 +323,7 @@ fun SettingsScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (!isConnected) {
                             Button(
-                                onClick = { viewModel.connectGoogleDrive() },
+                                onClick = { viewModel.connectGoogleDrive(context.findActivity()) },
                                 enabled = !uiState.isAuthorizingDrive,
                                 modifier = Modifier.testTag("connect_drive_button")
                             ) {
@@ -342,6 +355,13 @@ fun SettingsScreen(
                         }
                     }
 
+                    if (!isConnected) {
+                        DriveSetupChecklist(
+                            errorMessage = uiState.lastDriveAuthError,
+                            onShowMessage = onShowMessage
+                        )
+                    }
+
                     Spacer(modifier = Modifier.height(12.dp))
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Spacer(modifier = Modifier.height(10.dp))
@@ -369,44 +389,72 @@ fun SettingsScreen(
                     }
 
                     Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = deviceNameDraft,
+                            onValueChange = { deviceNameDraft = it },
+                            label = { Text("Device name (Drive subfolder)") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("device_name_input")
+                        )
+                        TextButton(
+                            onClick = { viewModel.setDeviceName(deviceNameDraft) },
+                            modifier = Modifier.testTag("save_device_name_button")
+                        ) {
+                            Text("Save")
+                        }
+                    }
+                    Text(
+                        text = "Drive path: ${settings.driveFolderName} / $resolvedDeviceName / ${if (settings.dailyDriveFolders) "YYYY-MM-DD/" else ""}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
                     SettingSwitchRow(
-                        title = "Auto-upload daily to Drive",
-                        subtitle = "Uploads Documents/.LoopVault files once a day (~1:00 AM) into dated Drive folders.",
+                        title = "Auto-upload to Drive (live internet + daily)",
+                        subtitle = "Uploads ${LoopVaultStorage.rootFolderLabel(context)} clips & Excel whenever internet is live and once daily (~1:00 AM).",
                         checked = settings.driveAutoUpload,
                         onCheckedChange = viewModel::setDriveAutoUpload,
                         testTag = "toggle_drive_auto_upload"
                     )
                     SettingSwitchRow(
                         title = "Wi-Fi only uploads",
-                        subtitle = "Pause automatic uploads while on metered cellular data.",
+                        subtitle = "Off = sync immediately on any live internet (Wi-Fi or mobile data).",
                         checked = settings.driveWifiOnly,
                         onCheckedChange = viewModel::setDriveWifiOnly,
                         testTag = "toggle_drive_wifi_only"
                     )
                     SettingSwitchRow(
                         title = "Delete local files after upload",
-                        subtitle = "Removes local recordings and past-day Excel files only after verified Drive upload.",
+                        subtitle = "Removes local recordings and past-month Excel files only after verified Drive upload.",
                         checked = settings.autoPruneAfterUpload,
                         onCheckedChange = viewModel::setAutoPruneAfterUpload,
                         testTag = "toggle_auto_prune"
                     )
                     SettingSwitchRow(
                         title = "Organize by daily Drive folders",
-                        subtitle = "Upload Excel workbooks, call recordings & clips into YYYY-MM-DD folders.",
+                        subtitle = "Upload call audio & clips into YYYY-MM-DD folders; monthly master Excel stays in root.",
                         checked = settings.dailyDriveFolders,
                         onCheckedChange = viewModel::setDailyDriveFolders,
                         testTag = "toggle_daily_drive_folders"
                     )
                     SettingSwitchRow(
-                        title = "Auto-export daily Excel (.xlsx)",
-                        subtitle = "Saves separate sheets for Recordings, Call Logs, Location Logs, Call Recordings & Activity inside YYYY-MM-DD.",
+                        title = "Auto-update monthly master Excel (.xlsx)",
+                        subtitle = "Appends daily rows into one workbook per month (Video Recordings, Call Records, Location, Activity Logs, Connectivity Status + Old Call Details).",
                         checked = settings.autoExportDailyCsv,
                         onCheckedChange = viewModel::setAutoExportDailyCsv,
                         testTag = "toggle_auto_export_csv"
                     )
                     SettingSwitchRow(
                         title = "Log GPS, Wi-Fi & cell tower",
-                        subtitle = "Capture location snapshots on recording start, segment save & Sync.",
+                        subtitle = "Capture location snapshots every 30 minutes, on recording start & Sync.",
                         checked = settings.logLocationEnabled,
                         onCheckedChange = viewModel::setLogLocationEnabled,
                         testTag = "toggle_log_location"
@@ -446,6 +494,84 @@ fun SettingsScreen(
                 SectionHeader(title = "Storage & Retention")
                 Spacer(modifier = Modifier.height(6.dp))
                 SlateCard {
+                    val hasCustomFolder = !settings.localFolderUri.isNullOrBlank() &&
+                        LoopVaultStorage.getCustomRootTreeUri(context) != null
+                    val activeFolderLabel = if (hasCustomFolder) {
+                        settings.localFolderLabel?.takeIf { it.isNotBlank() }
+                            ?: LoopVaultStorage.rootFolderLabel(context)
+                    } else {
+                        LoopVaultStorage.PRIVATE_ROOT_LABEL
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.FolderOpen,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column {
+                                Text(
+                                    text = "Local storage folder",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = activeFolderLabel,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        StatusBadge(
+                            label = if (hasCustomFolder) "Custom" else "Hidden",
+                            tint = if (hasCustomFolder) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
+                            container = if (hasCustomFolder) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.tertiaryContainer
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = if (hasCustomFolder) {
+                            "New recordings and Excel workbooks are saved to your chosen folder (.nomedia added to hide clips from Gallery; Android Files can still browse folders you pick)."
+                        } else {
+                            "Saved privately inside the app so neither recordings nor Excel workbooks appear in Files, Recents, or Gallery."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { folderPickerLauncher.launch(null) },
+                            modifier = Modifier.testTag("choose_local_folder_button")
+                        ) {
+                            Text(if (hasCustomFolder) "Change Folder" else "Choose Folder")
+                        }
+                        if (hasCustomFolder) {
+                            TextButton(
+                                onClick = { viewModel.resetLocalFolderToPrivate() },
+                                modifier = Modifier.testTag("reset_local_folder_button")
+                            ) {
+                                Text("Use Hidden Default")
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(modifier = Modifier.height(10.dp))
+
                     SettingSwitchRow(
                         title = "Keep all recordings (no overwrite)",
                         subtitle = "Never auto-delete old clips. Everything stays saved until you remove it.",
@@ -454,22 +580,91 @@ fun SettingsScreen(
                         testTag = "toggle_keep_all_recordings"
                     )
 
-                    Spacer(modifier = Modifier.height(8.dp))
+                    SettingSwitchRow(
+                        title = "Auto-record daily schedule",
+                        subtitle = "Starts at ${RecordingScheduleManager.formatTime(settings.scheduleStartHour, settings.scheduleStartMinute)} and stops at ${RecordingScheduleManager.formatTime(settings.scheduleEndHour, settings.scheduleEndMinute)} every day.",
+                        checked = settings.autoScheduleEnabled,
+                        onCheckedChange = viewModel::setAutoScheduleEnabled,
+                        testTag = "toggle_auto_schedule"
+                    )
+                    if (settings.autoScheduleEnabled) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    TimePickerDialog(
+                                        context,
+                                        { _, h, m -> viewModel.setScheduleStart(h, m) },
+                                        settings.scheduleStartHour,
+                                        settings.scheduleStartMinute,
+                                        true
+                                    ).show()
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("schedule_start_time_button")
+                            ) {
+                                Text("Start: ${RecordingScheduleManager.formatTime(settings.scheduleStartHour, settings.scheduleStartMinute)}")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    TimePickerDialog(
+                                        context,
+                                        { _, h, m -> viewModel.setScheduleEnd(h, m) },
+                                        settings.scheduleEndHour,
+                                        settings.scheduleEndMinute,
+                                        true
+                                    ).show()
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("schedule_end_time_button")
+                            ) {
+                                Text("End: ${RecordingScheduleManager.formatTime(settings.scheduleEndHour, settings.scheduleEndMinute)}")
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    val segLabel = if (settings.segmentMinutes == 60) "60 min (1 hour)" else "${settings.segmentMinutes} min"
                     Text(
-                        text = "Segment length: ${settings.segmentMinutes} min",
+                        text = "Segment length: $segLabel",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Length of each saved clip file. Recording runs continuously back-to-back with no gaps.",
+                        text = "Length of each clip file (60 min = 16 clips between 07:00 and 23:00).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(15, 30, 60, 120).forEach { presetMin ->
+                            val label = if (presetMin == 60) "1 hr (60m)" else if (presetMin == 120) "2 hr" else "${presetMin}m"
+                            FilterChip(
+                                selected = settings.segmentMinutes == presetMin,
+                                onClick = { viewModel.setSegmentMinutes(presetMin) },
+                                label = { Text(label) },
+                                modifier = Modifier.testTag("segment_preset_$presetMin")
+                            )
+                        }
+                    }
                     Slider(
-                        value = settings.segmentMinutes.toFloat(),
-                        onValueChange = { viewModel.setSegmentMinutes(it.roundToInt().coerceIn(1, 15)) },
-                        valueRange = 1f..15f,
-                        steps = 13
+                        value = settings.segmentMinutes.toFloat().coerceIn(5f, 120f),
+                        onValueChange = { viewModel.setSegmentMinutes(((it / 5f).roundToInt() * 5).coerceIn(5, 120)) },
+                        valueRange = 5f..120f,
+                        steps = 22
                     )
 
                     if (!settings.keepAllRecordings) {
@@ -540,23 +735,6 @@ fun SettingsScreen(
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = "Audio spike log threshold: ${settings.spikeThresholdDb} dB",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = "Tags loud moments in Logs so you can find them easily. Recording runs continuously at any volume.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Slider(
-                        value = settings.spikeThresholdDb.toFloat(),
-                        onValueChange = { viewModel.setSpikeThresholdDb(it.roundToInt().coerceIn(45, 95)) },
-                        valueRange = 45f..95f
-                    )
-
-                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = "Video quality",
                         style = MaterialTheme.typography.titleSmall,
@@ -770,4 +948,10 @@ private fun PermissionRow(
             }
         }
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

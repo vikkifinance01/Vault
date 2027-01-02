@@ -132,6 +132,12 @@ interface ActivityLogDao {
     @Query("SELECT * FROM activity_logs WHERE dateKey = :dateKey ORDER BY timestampMs ASC")
     suspend fun getByDateAsc(dateKey: String): List<ActivityLogEntry>
 
+    @Query("SELECT * FROM activity_logs WHERE dateKey LIKE :monthPrefix || '%' ORDER BY timestampMs ASC")
+    suspend fun getByMonthAsc(monthPrefix: String): List<ActivityLogEntry>
+
+    @Query("SELECT * FROM activity_logs WHERE category = 'CALL' AND timestampMs < :beforeMs ORDER BY timestampMs ASC")
+    suspend fun getCallsBeforeAsc(beforeMs: Long): List<ActivityLogEntry>
+
     @Query("SELECT * FROM activity_logs WHERE timestampMs >= :sinceMs ORDER BY timestampMs DESC LIMIT 300")
     suspend fun getSince(sinceMs: Long): List<ActivityLogEntry>
 
@@ -153,8 +159,14 @@ interface ActivityLogDao {
     @Query("UPDATE activity_logs SET syncStatus = :status WHERE dateKey = :dateKey")
     suspend fun updateSyncStatusForDate(dateKey: String, status: String)
 
+    @Query("UPDATE activity_logs SET syncStatus = :status WHERE dateKey LIKE :monthPrefix || '%'")
+    suspend fun updateSyncStatusForMonth(monthPrefix: String, status: String)
+
     @Query("DELETE FROM activity_logs WHERE id = :id")
     suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM activity_logs WHERE category = 'RECORDER' OR uniqueKey LIKE '%_' || :packageName")
+    suspend fun deleteSelfSpam(packageName: String)
 }
 
 @Dao
@@ -183,6 +195,12 @@ interface LocationLogDao {
     @Query("SELECT * FROM location_logs WHERE dateKey = :dateKey ORDER BY timestampMs ASC")
     suspend fun getByDateAsc(dateKey: String): List<LocationLogEntry>
 
+    @Query("SELECT * FROM location_logs WHERE dateKey LIKE :monthPrefix || '%' ORDER BY timestampMs ASC")
+    suspend fun getByMonthAsc(monthPrefix: String): List<LocationLogEntry>
+
+    @Query("SELECT MAX(timestampMs) FROM location_logs")
+    suspend fun getLatestTimestampMs(): Long?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entry: LocationLogEntry): Long
 
@@ -198,11 +216,17 @@ interface CallRecordingDao {
     @Query("SELECT * FROM call_recordings WHERE dateKey = :dateKey ORDER BY startTimeMs ASC")
     suspend fun getByDateAsc(dateKey: String): List<CallRecordingEntry>
 
+    @Query("SELECT * FROM call_recordings WHERE dateKey LIKE :monthPrefix || '%' ORDER BY startTimeMs ASC")
+    suspend fun getByMonthAsc(monthPrefix: String): List<CallRecordingEntry>
+
     @Query("SELECT * FROM call_recordings WHERE localDeletedAfterSync = 0 AND uploadStatus IN ('QUEUED', 'FAILED', 'LOCAL_ONLY') ORDER BY startTimeMs ASC")
     suspend fun getPendingUploads(): List<CallRecordingEntry>
 
     @Query("SELECT COUNT(*) FROM call_recordings WHERE dateKey = :dateKey AND localDeletedAfterSync = 0 AND uploadStatus != 'SYNCED'")
     suspend fun countPendingForDate(dateKey: String): Int
+
+    @Query("SELECT COUNT(*) FROM call_recordings WHERE dateKey LIKE :monthPrefix || '%' AND localDeletedAfterSync = 0 AND uploadStatus != 'SYNCED'")
+    suspend fun countPendingForMonth(monthPrefix: String): Int
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIgnore(entry: CallRecordingEntry): Long

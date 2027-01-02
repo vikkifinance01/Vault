@@ -122,14 +122,11 @@ fun BreathingRecDot(
 @Composable
 fun WaveformRibbon(
     samples: List<Float>,
-    thresholdFraction: Float,
     isRecording: Boolean,
     modifier: Modifier = Modifier
 ) {
     val barColor = MaterialTheme.colorScheme.primary
-    val spikeColor = MaterialTheme.colorScheme.secondary
     val idleColor = MaterialTheme.colorScheme.outline
-    val thresholdColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.42f)
 
     Canvas(
         modifier = modifier
@@ -141,29 +138,14 @@ fun WaveformRibbon(
         val barWidth = ((size.width - gap * (count - 1)) / count).coerceAtLeast(2f)
         val midY = size.height / 2f
 
-        // Threshold reference hairline
-        val thresholdHeight = (size.height * thresholdFraction.coerceIn(0.15f, 0.95f)) / 2f
-        drawLine(
-            color = thresholdColor,
-            start = Offset(0f, midY - thresholdHeight),
-            end = Offset(size.width, midY - thresholdHeight),
-            strokeWidth = 1.dp.toPx()
-        )
-        drawLine(
-            color = thresholdColor,
-            start = Offset(0f, midY + thresholdHeight),
-            end = Offset(size.width, midY + thresholdHeight),
-            strokeWidth = 1.dp.toPx()
-        )
-
         samples.forEachIndexed { idx, value ->
             val clamped = value.coerceIn(0.05f, 1f)
             val barHeight = (size.height * clamped * 0.92f).coerceAtLeast(4.dp.toPx())
             val x = idx * (barWidth + gap)
-            val color = when {
-                !isRecording -> idleColor
-                clamped >= thresholdFraction -> spikeColor
-                else -> barColor.copy(alpha = 0.55f + clamped * 0.45f)
+            val color = if (!isRecording) {
+                idleColor
+            } else {
+                barColor.copy(alpha = 0.55f + clamped * 0.45f)
             }
             drawRoundRect(
                 color = color,

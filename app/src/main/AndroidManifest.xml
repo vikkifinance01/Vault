@@ -79,6 +79,16 @@
             </intent-filter>
         </receiver>
 
+        <receiver
+            android:name=".capture.RecordingScheduleReceiver"
+            android:enabled="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.example.capture.action.SCHEDULE_START" />
+                <action android:name="com.example.capture.action.SCHEDULE_STOP" />
+            </intent-filter>
+        </receiver>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

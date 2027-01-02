@@ -3,10 +3,12 @@ package com.example.data.storage
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
@@ -14,6 +16,9 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class StorageTarget(
     val location: String,
@@ -24,64 +29,118 @@ data class StorageTarget(
 )
 
 /**
- * Stores recordings and daily CSV files inside the public Documents/LoopVault/ folder
- * without requesting broad storage permissions (uses MediaStore.Files on Android 10+).
- * Also remains backwards-compatible with any legacy internal File paths already stored in Room.
+ * Manages local storage for recordings, call audio, and the monthly master Excel workbook.
+ *
+ * - Default mode (no custom folder selected): stores everything inside the hidden app-private
+ *   vault directory (`<externalFilesDir>/.vault` with `.nomedia`), so neither recordings nor
+ *   Excel workbooks show up in Android's Files, Recents, or Gallery apps.
+ * - Custom folder mode: when the user selects a folder in Settings via SAF (`OpenDocumentTree`),
+ *   writes clips, call audio, and the monthly Excel workbook inside that chosen folder (and adds
+ *   `.nomedia` files so Gallery/Photos hide recorded media).
+ *
+ * Existing MediaStore URIs, SAF document URIs, and legacy file paths already stored in Room
+ * continue to resolve cleanly for playback, sharing, Drive upload, and deletion.
  */
 object LoopVaultStorage {
     const val ROOT_FOLDER_NAME = ".LoopVault"
     private const val FALLBACK_FOLDER_NAME = "LoopVault"
+    private const val PRIVATE_VAULT_DIR_NAME = ".vault"
     const val RECORDINGS_SUBFOLDER = "recordings"
     const val CALL_RECORDINGS_SUBFOLDER = "call_recordings"
     const val CSV_SUBFOLDER = "activity_csv"
     const val XLSX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    const val PUBLIC_ROOT_LABEL = "Documents/$ROOT_FOLDER_NAME"
-    const val PUBLIC_RECORDINGS_LABEL = "$PUBLIC_ROOT_LABEL/$RECORDINGS_SUBFOLDER"
-    const val PUBLIC_CSV_LABEL = "$PUBLIC_ROOT_LABEL/$CSV_SUBFOLDER"
 
-    fun dateFolderLabel(dateKey: String): String = "$PUBLIC_ROOT_LABEL/$dateKey"
-    fun callRecordingsFolderLabel(dateKey: String): String = "$PUBLIC_ROOT_LABEL/$dateKey/$CALL_RECORDINGS_SUBFOLDER"
+    const val PRIVATE_ROOT_LABEL = "Private Hidden Vault"
+    const val PUBLIC_ROOT_LABEL = PRIVATE_ROOT_LABEL
+    const val PUBLIC_RECORDINGS_LABEL = "$PRIVATE_ROOT_LABEL/$RECORDINGS_SUBFOLDER"
+    const val PUBLIC_CSV_LABEL = "$PRIVATE_ROOT_LABEL/$CSV_SUBFOLDER"
 
-    private val recordingsRelativePath: String =
-        "${Environment.DIRECTORY_DOCUMENTS}/$ROOT_FOLDER_NAME/$RECORDINGS_SUBFOLDER/"
-    private val recordingsFallbackRelativePath: String =
-        "${Environment.DIRECTORY_DOCUMENTS}/$FALLBACK_FOLDER_NAME/$RECORDINGS_SUBFOLDER/"
-    private val csvRelativePath: String =
-        "${Environment.DIRECTORY_DOCUMENTS}/$ROOT_FOLDER_NAME/$CSV_SUBFOLDER/"
-    private val csvFallbackRelativePath: String =
-        "${Environment.DIRECTORY_DOCUMENTS}/$FALLBACK_FOLDER_NAME/$CSV_SUBFOLDER/"
+    private const val PREFS_NAME = "loopvault_storage_prefs"
+    private const val KEY_TREE_URI = "custom_tree_uri"
+    private const val KEY_TREE_LABEL = "custom_tree_label"
 
-    private fun dateRelativePath(dateKey: String, root: String = ROOT_FOLDER_NAME): String =
-        "${Environment.DIRECTORY_DOCUMENTS}/$root/$dateKey/"
+    fun setCustomRootFolder(context: Context, treeUri: String?, label: String?) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().apply {
+            if (treeUri.isNullOrBlank()) {
+                remove(KEY_TREE_URI)
+                remove(KEY_TREE_LABEL)
+            } else {
+                putString(KEY_TREE_URI, treeUri)
+                if (label.isNullOrBlank()) {
+                    remove(KEY_TREE_LABEL)
+                } else {
+                    putString(KEY_TREE_LABEL, label)
+                }
+            }
+        }.apply()
+    }
 
-    private fun callRecordingsRelativePath(dateKey: String, root: String = ROOT_FOLDER_NAME): String =
-        "${Environment.DIRECTORY_DOCUMENTS}/$root/$dateKey/$CALL_RECORDINGS_SUBFOLDER/"
+    fun getCustomRootTreeUri(context: Context): Uri? {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_TREE_URI, null)?.takeIf { it.isNotBlank() } ?: return null
+        val uri = try { Uri.parse(raw) } catch (_: Exception) { return null }
+        return if (hasPersistedWriteAccess(context, uri)) uri else null
+    }
+
+    fun rootFolderLabel(context: Context? = null): String {
+        if (context == null) return PRIVATE_ROOT_LABEL
+        val activeUri = getCustomRootTreeUri(context) ?: return PRIVATE_ROOT_LABEL
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val saved = prefs.getString(KEY_TREE_LABEL, null)?.takeIf { it.isNotBlank() }
+        return saved ?: formatTreeLabel(activeUri)
+    }
+
+    fun dateFolderLabel(dateKey: String, context: Context? = null): String =
+        "${rootFolderLabel(context)}/$dateKey"
+
+    fun callRecordingsFolderLabel(dateKey: String, context: Context? = null): String =
+        "${rootFolderLabel(context)}/$dateKey/$CALL_RECORDINGS_SUBFOLDER"
+
+    fun formatTreeLabel(treeUri: Uri): String {
+        val docId = try {
+            DocumentsContract.getTreeDocumentId(treeUri)
+        } catch (_: Exception) {
+            treeUri.lastPathSegment.orEmpty()
+        }
+        val cleaned = docId
+            .replace("primary:", "Internal/")
+            .replace(':', '/')
+            .trim('/')
+        return cleaned.ifBlank { "Selected Folder" }
+    }
+
+    fun hasPersistedWriteAccess(context: Context, treeUri: Uri): Boolean = try {
+        val target = treeUri.toString()
+        context.contentResolver.persistedUriPermissions.any { perm ->
+            perm.uri.toString() == target && perm.isReadPermission && perm.isWritePermission
+        }
+    } catch (_: Exception) {
+        false
+    }
 
     fun isContentUri(location: String): Boolean = location.startsWith("content://")
 
     fun createRecordingTarget(
         context: Context,
         displayName: String,
-        mimeType: String
+        mimeType: String,
+        dateKey: String = todayDateKey()
     ): StorageTarget {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            val uri = insertMediaStoreFile(context, collection, displayName, mimeType, recordingsRelativePath)
-                ?.also { ensureNoMediaFile(context, collection, recordingsRelativePath) }
-                ?: insertMediaStoreFile(context, collection, displayName, mimeType, recordingsFallbackRelativePath)
-                    ?.also { ensureNoMediaFile(context, collection, recordingsFallbackRelativePath) }
-            if (uri != null) {
-                return StorageTarget(
-                    location = uri.toString(),
-                    displayName = displayName,
-                    mimeType = mimeType,
-                    uri = uri
-                )
-            }
+        getCustomRootTreeUri(context)?.let { treeUri ->
+            createSafTarget(
+                context = context,
+                treeUri = treeUri,
+                subFolders = listOf(dateKey),
+                displayName = displayName,
+                mimeType = mimeType,
+                replaceExisting = false,
+                addNoMedia = true
+            )?.let { return it }
         }
-        val legacyDir = legacyDocumentsDir(context, RECORDINGS_SUBFOLDER)
-        ensureLegacyNoMedia(legacyDir)
-        val file = File(legacyDir, displayName)
+        val dir = privateVaultDir(context, dateKey)
+        ensureNoMedia(dir)
+        val file = File(dir, displayName)
         return StorageTarget(
             location = file.absolutePath,
             displayName = displayName,
@@ -90,70 +149,29 @@ object LoopVaultStorage {
         )
     }
 
-    private fun insertMediaStoreFile(
-        context: Context,
-        collection: Uri,
-        displayName: String,
-        mimeType: String,
-        relativePath: String
-    ): Uri? = try {
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
-            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
+    fun openWritableDescriptor(context: Context, target: StorageTarget): ParcelFileDescriptor? = try {
+        when {
+            target.uri != null -> context.contentResolver.openFileDescriptor(target.uri, "rw")
+            target.legacyFile != null -> ParcelFileDescriptor.open(
+                target.legacyFile,
+                ParcelFileDescriptor.MODE_CREATE or
+                    ParcelFileDescriptor.MODE_READ_WRITE or
+                    ParcelFileDescriptor.MODE_TRUNCATE
+            )
+            else -> null
         }
-        context.contentResolver.insert(collection, values)
     } catch (_: Exception) {
         null
     }
 
-    private fun ensureNoMediaFile(context: Context, collection: Uri, relativePath: String) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        try {
-            if (findMediaStoreFile(context, collection, ".nomedia", relativePath) != null) return
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, ".nomedia")
-                put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
-                put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
-            }
-            context.contentResolver.insert(collection, values)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun ensureLegacyNoMedia(dir: File) {
-        try {
-            val nomedia = File(dir, ".nomedia")
-            if (!nomedia.exists()) nomedia.createNewFile()
-        } catch (_: Exception) {
-        }
-    }
-
-    fun openWritableDescriptor(context: Context, target: StorageTarget): ParcelFileDescriptor? {
-        return try {
-            when {
-                target.uri != null -> context.contentResolver.openFileDescriptor(target.uri, "rw")
-                target.legacyFile != null -> ParcelFileDescriptor.open(
-                    target.legacyFile,
-                    ParcelFileDescriptor.MODE_CREATE or
-                        ParcelFileDescriptor.MODE_READ_WRITE or
-                        ParcelFileDescriptor.MODE_TRUNCATE
-                )
-                else -> null
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
     fun finalizePending(context: Context, target: StorageTarget) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && target.uri != null) {
+        val uri = target.uri ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri.authority == MediaStore.AUTHORITY) {
             try {
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.IS_PENDING, 0)
                 }
-                context.contentResolver.update(target.uri, values, null, null)
+                context.contentResolver.update(uri, values, null, null)
             } catch (_: Exception) {
             }
         }
@@ -165,37 +183,22 @@ object LoopVaultStorage {
         contentUtf8WithBom: String
     ): StorageTarget {
         val bytes = contentUtf8WithBom.toByteArray(StandardCharsets.UTF_8)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            val existingUri = findMediaStoreFile(context, collection, fileName, csvRelativePath)
-                ?: findMediaStoreFile(context, collection, fileName, csvFallbackRelativePath)
-            val targetUri = existingUri
-                ?: insertMediaStoreFile(context, collection, fileName, "text/csv", csvRelativePath)
-                ?: insertMediaStoreFile(context, collection, fileName, "text/csv", csvFallbackRelativePath)
-            if (targetUri != null) {
-                try {
-                    context.contentResolver.openOutputStream(targetUri, "wt")?.use { os ->
-                        os.write(bytes)
-                        os.flush()
-                    }
-                    if (existingUri == null) {
-                        val done = ContentValues().apply {
-                            put(MediaStore.MediaColumns.IS_PENDING, 0)
-                        }
-                        context.contentResolver.update(targetUri, done, null, null)
-                    }
-                    return StorageTarget(
-                        location = targetUri.toString(),
-                        displayName = fileName,
-                        mimeType = "text/csv",
-                        uri = targetUri
-                    )
-                } catch (_: Exception) {
-                    // Fall through to legacy directory only if MediaStore write unexpectedly failed.
-                }
+        getCustomRootTreeUri(context)?.let { treeUri ->
+            val target = createSafTarget(
+                context = context,
+                treeUri = treeUri,
+                subFolders = listOf(CSV_SUBFOLDER),
+                displayName = fileName,
+                mimeType = "text/csv",
+                replaceExisting = true,
+                addNoMedia = true
+            )
+            if (target?.uri != null && writeBytesToUri(context, target.uri, bytes)) {
+                return target
             }
         }
-        val dir = legacyDocumentsDir(context, CSV_SUBFOLDER)
+        val dir = privateVaultDir(context, CSV_SUBFOLDER)
+        ensureNoMedia(dir)
         val file = File(dir, fileName)
         file.writeBytes(bytes)
         return StorageTarget(
@@ -212,43 +215,64 @@ object LoopVaultStorage {
         fileName: String,
         xlsxBytes: ByteArray
     ): StorageTarget {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            val primaryRel = dateRelativePath(dateKey, ROOT_FOLDER_NAME)
-            val fallbackRel = dateRelativePath(dateKey, FALLBACK_FOLDER_NAME)
-            val existingUri = findMediaStoreFile(context, collection, fileName, primaryRel)
-                ?: findMediaStoreFile(context, collection, fileName, fallbackRel)
-            val targetUri = existingUri
-                ?: insertMediaStoreFile(context, collection, fileName, XLSX_MIME_TYPE, primaryRel)
-                    ?.also { ensureNoMediaFile(context, collection, primaryRel) }
-                ?: insertMediaStoreFile(context, collection, fileName, XLSX_MIME_TYPE, fallbackRel)
-                    ?.also { ensureNoMediaFile(context, collection, fallbackRel) }
-            if (targetUri != null) {
-                try {
-                    context.contentResolver.openOutputStream(targetUri, "wt")?.use { os ->
-                        os.write(xlsxBytes)
-                        os.flush()
-                    }
-                    if (existingUri == null) {
-                        val done = ContentValues().apply {
-                            put(MediaStore.MediaColumns.IS_PENDING, 0)
-                        }
-                        context.contentResolver.update(targetUri, done, null, null)
-                    }
-                    return StorageTarget(
-                        location = targetUri.toString(),
-                        displayName = fileName,
-                        mimeType = XLSX_MIME_TYPE,
-                        uri = targetUri
-                    )
-                } catch (_: Exception) {
-                }
+        getCustomRootTreeUri(context)?.let { treeUri ->
+            val target = createSafTarget(
+                context = context,
+                treeUri = treeUri,
+                subFolders = listOf(dateKey),
+                displayName = fileName,
+                mimeType = XLSX_MIME_TYPE,
+                replaceExisting = true,
+                addNoMedia = true
+            )
+            if (target?.uri != null && writeBytesToUri(context, target.uri, xlsxBytes)) {
+                return target
             }
         }
-        val dir = legacyDocumentsDir(context, dateKey)
-        ensureLegacyNoMedia(dir)
+        val dir = privateVaultDir(context, dateKey)
+        ensureNoMedia(dir)
         val file = File(dir, fileName)
         file.writeBytes(xlsxBytes)
+        return StorageTarget(
+            location = file.absolutePath,
+            displayName = fileName,
+            mimeType = XLSX_MIME_TYPE,
+            legacyFile = file
+        )
+    }
+
+    /**
+     * Writes (or overwrites in place) the monthly master Excel workbook.
+     * In default mode, saves inside the hidden app-private vault so Excel files never appear
+     * in Android's Files, Recents, or Gallery apps, and removes any stale public duplicate
+     * under Documents/.LoopVault/ only after the private file is verified written.
+     */
+    fun writeMonthlyExcel(
+        context: Context,
+        fileName: String,
+        xlsxBytes: ByteArray
+    ): StorageTarget {
+        getCustomRootTreeUri(context)?.let { treeUri ->
+            val target = createSafTarget(
+                context = context,
+                treeUri = treeUri,
+                subFolders = emptyList(),
+                displayName = fileName,
+                mimeType = XLSX_MIME_TYPE,
+                replaceExisting = true,
+                addNoMedia = true
+            )
+            if (target?.uri != null && writeBytesToUri(context, target.uri, xlsxBytes)) {
+                return target
+            }
+        }
+        val dir = privateVaultDir(context, "")
+        ensureNoMedia(dir)
+        val file = File(dir, fileName)
+        file.writeBytes(xlsxBytes)
+        if (file.exists() && file.length() > 0L) {
+            removePublicExcelDuplicate(context, fileName)
+        }
         return StorageTarget(
             location = file.absolutePath,
             displayName = fileName,
@@ -263,25 +287,19 @@ object LoopVaultStorage {
         displayName: String,
         mimeType: String = "audio/mp4"
     ): StorageTarget {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            val primaryRel = callRecordingsRelativePath(dateKey, ROOT_FOLDER_NAME)
-            val fallbackRel = callRecordingsRelativePath(dateKey, FALLBACK_FOLDER_NAME)
-            val uri = insertMediaStoreFile(context, collection, displayName, mimeType, primaryRel)
-                ?.also { ensureNoMediaFile(context, collection, primaryRel) }
-                ?: insertMediaStoreFile(context, collection, displayName, mimeType, fallbackRel)
-                    ?.also { ensureNoMediaFile(context, collection, fallbackRel) }
-            if (uri != null) {
-                return StorageTarget(
-                    location = uri.toString(),
-                    displayName = displayName,
-                    mimeType = mimeType,
-                    uri = uri
-                )
-            }
+        getCustomRootTreeUri(context)?.let { treeUri ->
+            createSafTarget(
+                context = context,
+                treeUri = treeUri,
+                subFolders = listOf(dateKey, CALL_RECORDINGS_SUBFOLDER),
+                displayName = displayName,
+                mimeType = mimeType,
+                replaceExisting = false,
+                addNoMedia = true
+            )?.let { return it }
         }
-        val dir = legacyDocumentsDir(context, "$dateKey/$CALL_RECORDINGS_SUBFOLDER")
-        ensureLegacyNoMedia(dir)
+        val dir = privateVaultDir(context, "$dateKey/$CALL_RECORDINGS_SUBFOLDER")
+        ensureNoMedia(dir)
         val file = File(dir, displayName)
         return StorageTarget(
             location = file.absolutePath,
@@ -413,7 +431,15 @@ object LoopVaultStorage {
         if (location.isNullOrBlank()) return false
         return try {
             if (isContentUri(location)) {
-                context.contentResolver.delete(Uri.parse(location), null, null) > 0
+                val uri = Uri.parse(location)
+                val deletedDoc = try {
+                    if (DocumentsContract.isDocumentUri(context, uri)) {
+                        DocumentsContract.deleteDocument(context.contentResolver, uri)
+                    } else false
+                } catch (_: Exception) {
+                    false
+                }
+                deletedDoc || context.contentResolver.delete(uri, null, null) > 0
             } else {
                 val file = File(location)
                 if (file.exists()) file.delete() else false
@@ -447,6 +473,190 @@ object LoopVaultStorage {
         null
     }
 
+    /**
+     * Checks if a newly picked tree URI can be accessed persistently with read+write rights.
+     */
+    fun takeFolderPermission(context: Context, treeUri: Uri): Boolean = try {
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        context.contentResolver.takePersistableUriPermission(treeUri, flags)
+        true
+    } catch (_: Exception) {
+        false
+    }
+
+    fun releaseFolderPermission(context: Context, oldTreeUri: String?) {
+        if (oldTreeUri.isNullOrBlank()) return
+        try {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            context.contentResolver.releasePersistableUriPermission(Uri.parse(oldTreeUri), flags)
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Removes any old duplicate master Excel workbook in public Documents/.LoopVault/ or
+     * Documents/LoopVault/ so it stops appearing in Android's Files app.
+     */
+    fun removePublicExcelDuplicate(context: Context, fileName: String) {
+        if (!fileName.endsWith(".xlsx", ignoreCase = true)) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            for (root in listOf(ROOT_FOLDER_NAME, FALLBACK_FOLDER_NAME)) {
+                val rel = "${Environment.DIRECTORY_DOCUMENTS}/$root/"
+                findMediaStoreFile(context, collection, fileName, rel)?.let { uri ->
+                    try {
+                        context.contentResolver.delete(uri, null, null)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+        try {
+            @Suppress("DEPRECATION")
+            val publicDocs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+            if (publicDocs != null) {
+                for (root in listOf(ROOT_FOLDER_NAME, FALLBACK_FOLDER_NAME)) {
+                    val f = File(publicDocs, "$root/$fileName")
+                    if (f.exists()) f.delete()
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun createSafTarget(
+        context: Context,
+        treeUri: Uri,
+        subFolders: List<String>,
+        displayName: String,
+        mimeType: String,
+        replaceExisting: Boolean,
+        addNoMedia: Boolean
+    ): StorageTarget? = try {
+        val resolver = context.contentResolver
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        var currentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+        if (addNoMedia) ensureSafNoMedia(context, treeUri, currentDocUri)
+
+        for (segment in subFolders) {
+            val clean = segment.trim('/').ifBlank { continue }
+            currentDocUri = findOrCreateSafFolder(context, treeUri, currentDocUri, clean) ?: return null
+            if (addNoMedia) ensureSafNoMedia(context, treeUri, currentDocUri)
+        }
+
+        val docUri = if (replaceExisting) {
+            findSafChild(context, treeUri, currentDocUri, displayName)?.first
+                ?: DocumentsContract.createDocument(resolver, currentDocUri, mimeType, displayName)
+        } else {
+            DocumentsContract.createDocument(resolver, currentDocUri, mimeType, displayName)
+        } ?: return null
+
+        StorageTarget(
+            location = docUri.toString(),
+            displayName = displayName,
+            mimeType = mimeType,
+            uri = docUri
+        )
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun findOrCreateSafFolder(
+        context: Context,
+        treeUri: Uri,
+        parentDocUri: Uri,
+        folderName: String
+    ): Uri? {
+        val existing = findSafChild(context, treeUri, parentDocUri, folderName)
+        if (existing != null && existing.second == DocumentsContract.Document.MIME_TYPE_DIR) {
+            return existing.first
+        }
+        return try {
+            DocumentsContract.createDocument(
+                context.contentResolver,
+                parentDocUri,
+                DocumentsContract.Document.MIME_TYPE_DIR,
+                folderName
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun findSafChild(
+        context: Context,
+        treeUri: Uri,
+        parentDocUri: Uri,
+        displayName: String
+    ): Pair<Uri, String>? {
+        val parentDocId = DocumentsContract.getDocumentId(parentDocUri)
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+        return try {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(1)
+                    if (name == displayName) {
+                        val childId = cursor.getString(0)
+                        val mime = cursor.getString(2).orEmpty()
+                        return DocumentsContract.buildDocumentUriUsingTree(treeUri, childId) to mime
+                    }
+                }
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun ensureSafNoMedia(context: Context, treeUri: Uri, folderDocUri: Uri) {
+        try {
+            if (findSafChild(context, treeUri, folderDocUri, ".nomedia") != null) return
+            DocumentsContract.createDocument(
+                context.contentResolver,
+                folderDocUri,
+                "application/octet-stream",
+                ".nomedia"
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun writeBytesToUri(context: Context, uri: Uri, bytes: ByteArray): Boolean = try {
+        context.contentResolver.openOutputStream(uri, "wt")?.use { os ->
+            os.write(bytes)
+            os.flush()
+        } ?: return false
+        true
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun privateVaultDir(context: Context, subFolder: String): File {
+        val base = context.getExternalFilesDir(null) ?: context.filesDir
+        val root = File(base, PRIVATE_VAULT_DIR_NAME)
+        if (!root.exists()) root.mkdirs()
+        ensureNoMedia(root)
+        val target = if (subFolder.isBlank()) root else File(root, subFolder)
+        if (!target.exists()) target.mkdirs()
+        return target
+    }
+
+    private fun ensureNoMedia(dir: File) {
+        try {
+            val nomedia = File(dir, ".nomedia")
+            if (!nomedia.exists()) nomedia.createNewFile()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun todayDateKey(): String =
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+
     private fun findMediaStoreFile(
         context: Context,
         collection: Uri,
@@ -467,24 +677,5 @@ object LoopVaultStorage {
         } catch (_: Exception) {
             null
         }
-    }
-
-    private fun legacyDocumentsDir(context: Context, subFolder: String): File {
-        @Suppress("DEPRECATION")
-        val publicDocs = try {
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
-        } catch (_: Exception) {
-            null
-        }
-        if (publicDocs != null) {
-            val target = File(publicDocs, "$ROOT_FOLDER_NAME/$subFolder")
-            if (target.exists() || target.mkdirs()) {
-                if (target.canWrite()) return target
-            }
-        }
-        val appDocs = context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir
-        val fallback = File(appDocs, "$ROOT_FOLDER_NAME/$subFolder")
-        if (!fallback.exists()) fallback.mkdirs()
-        return fallback
     }
 }
